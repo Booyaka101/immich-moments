@@ -29,6 +29,9 @@ def test_defaults_without_anything_set() -> None:
     assert config.ml_url == DEFAULT_ML_URL
     assert config.visual_weight == 0.65
     assert config.port == 8099
+    assert config.scene_hwaccel == "none"
+    assert config.vaapi_device == "/dev/dri/renderD128"
+    assert config.scene_detect_width == 1280
 
 
 def test_environment_beats_the_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -218,3 +221,20 @@ def test_ensure_dirs_reports_the_directory_it_could_not_create(tmp_path: Path) -
     blocker.write_text("not a directory", encoding="utf-8")
     with pytest.raises(ConfigError, match="cannot create"):
         Config(data_dir=blocker).ensure_dirs()
+
+
+@pytest.mark.parametrize("mode", ["none", "vaapi", "auto"])
+def test_scene_hwaccel_accepts_valid_modes(mode: str) -> None:
+    config = load_config(overrides={"scene_hwaccel": mode, "scene_detect_width": 0})
+    assert config.scene_hwaccel == mode
+    assert config.scene_detect_width == 0
+
+
+def test_scene_hwaccel_rejects_unknown_mode_and_empty_vaapi_device() -> None:
+    with pytest.raises(ConfigError, match="scene_hwaccel"):
+        load_config(overrides={"scene_hwaccel": "cuda"})
+    with pytest.raises(ConfigError, match="vaapi_device"):
+        load_config(overrides={"scene_hwaccel": "vaapi", "vaapi_device": "   "})
+    with pytest.raises(ConfigError, match="scene_detect_width"):
+        load_config(overrides={"scene_detect_width": -1})
+    assert load_config(overrides={"scene_hwaccel": "auto", "vaapi_device": ""}).vaapi_device == ""

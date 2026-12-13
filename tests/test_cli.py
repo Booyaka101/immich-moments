@@ -95,6 +95,24 @@ def test_a_working_ffmpeg_is_one_quiet_line(monkeypatch: pytest.MonkeyPatch) -> 
     assert _ffmpeg_rows() == [("[green]OK[/]", "ffmpeg", "/usr/bin/ffmpeg")]
 
 
+def test_doctor_reports_scene_decode_row_when_hwaccel_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("immich_moments.cli.ffprobe_path", lambda: "/usr/bin/ffprobe")
+    monkeypatch.setattr("immich_moments.cli.ffmpeg_path", lambda: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("immich_moments.cli.has_zscale", lambda: True)
+
+    monkeypatch.setattr("immich_moments.cli.has_vaapi", lambda dev: dev == "/dev/dri/renderD128")
+    ready = _ffmpeg_rows(Config(scene_hwaccel="auto"))
+    assert ready[-1] == ("[green]OK[/]", "Scene decode", "VAAPI ready on /dev/dri/renderD128")
+
+    monkeypatch.setattr("immich_moments.cli.has_vaapi", lambda _dev: False)
+    fallback = _ffmpeg_rows(Config(scene_hwaccel="vaapi"))
+    assert fallback[-1] == (
+        "[yellow]--[/]",
+        "Scene decode",
+        "VAAPI unavailable on /dev/dri/renderD128; using CPU OpenCV fallback",
+    )
+
+
 def test_missing_credentials_name_the_variable(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     code, _ = run("doctor", monkeypatch=monkeypatch)
     assert code == ConfigError.exit_code

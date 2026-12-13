@@ -31,6 +31,8 @@ dependencies = [
     # warns about if you ask for it anyway.
     "scenedetect>=0.7",
     "faster-whisper>=1.0",
+    # faster-whisper 1.2.1 passes metadata_errors="ignore", which was removed in PyAV 19.
+    "av<19",
     "pillow>=10.2",
     "fastapi>=0.110",
     "uvicorn>=0.29",

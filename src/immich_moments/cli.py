@@ -32,7 +32,7 @@ from .faces import pad_thumbnail
 from .immich import ImmichClient
 from .indexer import Indexer, run_index
 from .labels import build_label_index
-from .media import ffmpeg_path, ffprobe_path, has_zscale
+from .media import ffmpeg_path, ffprobe_path, has_vaapi, has_zscale
 from .ml import MLClient
 from .search import Filters, Hit, date_range, nothing_close, resolve_albums, resolve_people
 from .search import search as run_search
@@ -99,7 +99,7 @@ def _clients(config: Config) -> tuple[ImmichClient, MLClient, str, str]:
 BAD = "[red]!![/]"
 
 
-def _ffmpeg_rows() -> list[tuple[str, str, str]]:
+def _ffmpeg_rows(config: Config | None = None) -> list[tuple[str, str, str]]:
     """The one prerequisite that is not a Python dependency, so the one most likely missing.
 
     Without it every other check passes and the first index run is what tells you.
@@ -118,6 +118,17 @@ def _ffmpeg_rows() -> list[tuple[str, str, str]]:
                 "flat washed out colours CLIP then sees",
             )
         )
+    if config is not None and config.scene_hwaccel != "none":
+        if has_vaapi(config.vaapi_device):
+            rows.append(("[green]OK[/]", "Scene decode", f"VAAPI ready on {config.vaapi_device}"))
+        else:
+            rows.append(
+                (
+                    "[yellow]--[/]",
+                    "Scene decode",
+                    f"VAAPI unavailable on {config.vaapi_device}; using CPU OpenCV fallback",
+                )
+            )
     return rows
 
 
@@ -131,7 +142,7 @@ def doctor(
     table = Table(show_header=False, box=None, pad_edge=False)
     ok = True
 
-    rows = _ffmpeg_rows()
+    rows = _ffmpeg_rows(config)
     for row in rows:
         table.add_row(*row)
     if any(row[0] == BAD for row in rows):

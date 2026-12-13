@@ -43,6 +43,9 @@ class Config:
     scene_threshold: float = 27.0
     min_scene_seconds: float = 1.5
     max_scene_seconds: float = 20.0
+    scene_hwaccel: str = "none"
+    vaapi_device: str = "/dev/dri/renderD128"
+    scene_detect_width: int = 1280
 
     # faces
     face_min_score: float = 0.7
@@ -227,11 +230,18 @@ def _validate(config: Config) -> None:
         "scene_threshold",
         "min_scene_seconds",
         "max_scene_seconds",
+        "scene_detect_width",
         "label_min_zscore",
         "min_request_interval",
     ):
         if getattr(config, name) < 0:
             raise ConfigError(f"{name} must be non-negative")
+    if config.scene_hwaccel not in {"none", "vaapi", "auto"}:
+        raise ConfigError(
+            f"scene_hwaccel must be one of 'none', 'vaapi', 'auto', got {config.scene_hwaccel!r}"
+        )
+    if config.scene_hwaccel == "vaapi" and not config.vaapi_device.strip():
+        raise ConfigError("vaapi_device must be non-empty when scene_hwaccel is 'vaapi'")
     if not 1 <= config.port <= 65535:
         raise ConfigError(f"port must be between 1 and 65535, got {config.port}")
 
