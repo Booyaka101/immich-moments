@@ -301,6 +301,9 @@ class Indexer:
                 threshold=self.config.scene_threshold,
                 min_seconds=self.config.min_scene_seconds,
                 max_seconds=self.config.max_scene_seconds,
+                hwaccel=self.config.scene_hwaccel,
+                vaapi_device=self.config.vaapi_device,
+                detect_width=self.config.scene_detect_width,
             )
             records: list[SceneRecord] = []
             for scene in cut_list:

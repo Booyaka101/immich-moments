@@ -809,3 +809,27 @@ def test_run_index_rejects_incompatible_shard_and_skip_discover(
             labels_path=None,
             **kwargs,
         )
+
+
+def test_indexer_passes_scene_hwaccel_config_to_detect_scenes(
+    config: Config, store: Store, colour_video: Path, labels_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config.scene_hwaccel = "auto"
+    config.vaapi_device = "/dev/dri/renderD129"
+    config.scene_detect_width = 960
+    captured: dict[str, object] = {}
+
+    import immich_moments.indexer as indexer_mod
+
+    real_detect_scenes = indexer_mod.detect_scenes
+
+    def spy_detect_scenes(*args, **kwargs):
+        captured.update(kwargs)
+        return real_detect_scenes(*args, **{**kwargs, "hwaccel": "none"})
+
+    monkeypatch.setattr(indexer_mod, "detect_scenes", spy_detect_scenes)
+    index(config, store, colour_video, labels_file)
+
+    assert captured["hwaccel"] == "auto"
+    assert captured["vaapi_device"] == "/dev/dri/renderD129"
+    assert captured["detect_width"] == 960

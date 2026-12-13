@@ -51,6 +51,7 @@ description, so the moments are findable from Immich's own search bar too.
 - Immich's machine-learning container reachable on its own port, usually 3003
 - ffmpeg and ffprobe on PATH
 - Python 3.12 or newer
+- PyAV `<19` (pinned in package metadata because `faster-whisper` 1.2.1 passes `metadata_errors="ignore"`, which PyAV 19 removed)
 - A GPU is optional. On `small`, Whisper transcribed 28 minutes of audio in 40 seconds on a
   desktop CPU, model load included. A GPU makes that faster, not possible.
 
@@ -183,6 +184,16 @@ eligible for retry; use `--since all` when its restoration did not change its Im
 Run only one indexer per data directory. Stop the web server before `--reindex`, then restart it
 afterwards. Write locking protects vector appends and recovery, but concurrent indexers and
 rebuilding while serving are not supported.
+
+For faster visual passes on a single machine, `--workers N` (`index_workers`) downloads, probes,
+detects scenes, embeds frames, and extracts audio across `N` threads while serializing SQLite and
+vector writes. To split a backlog across runs or workers, `--shard INDEX/TOTAL` (`shard`, e.g.
+`0/4`) selects a deterministic CRC32 slice of pending assets, and `--skip-discover` skips the
+initial Immich discovery and album refresh against an already-populated queue. Neither `--shard`
+nor `--skip-discover` can be combined with `--prune` or `--reindex`. On Linux with VAAPI,
+`scene_hwaccel` (`auto` or `vaapi`) decodes and downscales frames to NV12 on `vaapi_device` up to
+`scene_detect_width` (never upscaling) before PySceneDetect runs, falling back to CPU OpenCV on
+error or truncated output.
 
 The model is whichever one your Immich is configured with, under Administration, Settings,
 Machine Learning. A bigger one than Immich's `ViT-B-32__openai` default is worth considering if
@@ -651,6 +662,9 @@ command line flag wins over both.
 | `scene_threshold` | `IMMICH_MOMENTS_SCENE_THRESHOLD` | `27.0` | PySceneDetect content threshold |
 | `min_scene_seconds` | `IMMICH_MOMENTS_MIN_SCENE_SECONDS` | `1.5` | Shorter cuts get merged |
 | `max_scene_seconds` | `IMMICH_MOMENTS_MAX_SCENE_SECONDS` | `20.0` | Long takes get split |
+| `scene_hwaccel` | `IMMICH_MOMENTS_SCENE_HWACCEL` | `none` | `none`, `auto`, or `vaapi` hardware scene decode on Linux |
+| `vaapi_device` | `IMMICH_MOMENTS_VAAPI_DEVICE` | `/dev/dri/renderD128` | DRM render device for VAAPI scene decode |
+| `scene_detect_width` | `IMMICH_MOMENTS_SCENE_DETECT_WIDTH` | `1280` | Maximum width for VAAPI scene detection (`0` disables scaling; never upscales) |
 | `face_min_score` | `IMMICH_MOMENTS_FACE_MIN_SCORE` | `0.7` | Detection confidence floor |
 | `face_max_distance` | `IMMICH_MOMENTS_FACE_MAX_DISTANCE` | `0.5` | How close a face must be to count as that person |
 | `whisper_model` | `IMMICH_MOMENTS_WHISPER_MODEL` | `small` | Any faster-whisper model name |
@@ -666,6 +680,8 @@ command line flag wins over both.
 | `download_timeout` | `IMMICH_MOMENTS_DOWNLOAD_TIMEOUT` | `900.0` | Seconds before downloading one original gives up |
 | `max_retries` | `IMMICH_MOMENTS_MAX_RETRIES` | `5` | Attempts at a failed or rate-limited request before the asset is recorded as failed |
 | `min_request_interval` | `IMMICH_MOMENTS_MIN_REQUEST_INTERVAL` | `0.0` | Seconds to leave between Immich requests, for a server you do not want to hammer |
+| `index_workers` | `IMMICH_MOMENTS_INDEX_WORKERS` | `1` | Concurrent visual indexing workers (`--workers`) |
+| `shard` | `IMMICH_MOMENTS_SHARD` | none | Deterministic asset shard `INDEX/TOTAL`, e.g. `0/4` (`--shard`) |
 
 ```toml
 [immich_moments]
