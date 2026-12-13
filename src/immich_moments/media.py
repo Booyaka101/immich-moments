@@ -6,7 +6,9 @@ import functools
 import json
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 
 from .errors import MediaError
@@ -28,6 +30,10 @@ class MediaInfo:
     has_audio: bool
     is_hdr: bool
     rotation: int
+    fps: Fraction | None = None
+    nb_frames: int | None = None
+    stored_width: int = 0
+    stored_height: int = 0
 
 
 @functools.cache
@@ -46,16 +52,31 @@ def ffprobe_path() -> str:
     return path
 
 
+def _ffmpeg_probe(*flags: str) -> str:
+    try:
+        result = subprocess.run(  # noqa: S603
+            [ffmpeg_path(), "-hide_banner", *flags], capture_output=True, text=True, timeout=30
+        )
+    except (OSError, subprocess.SubprocessError, MediaError):
+        return ""
+    return result.stdout
+
+
 @functools.cache
 def has_zscale() -> bool:
     """zscale needs libzimg, which not every ffmpeg build has. Without it, HDR is not tone mapped."""
-    try:
-        result = subprocess.run(  # noqa: S603
-            [ffmpeg_path(), "-hide_banner", "-filters"], capture_output=True, text=True, timeout=30
-        )
-    except (OSError, subprocess.SubprocessError):
+    return " zscale " in _ffmpeg_probe("-filters")
+
+
+@functools.cache
+def has_vaapi(device: str = "/dev/dri/renderD128") -> bool:
+    """True on Linux when the render device exists and ffmpeg supports vaapi + scale_vaapi."""
+    if not sys.platform.startswith("linux") or not device or not device.strip():
         return False
-    return " zscale " in result.stdout
+    if not Path(device).exists():
+        return False
+    hwaccels = {line.strip() for line in _ffmpeg_probe("-hwaccels").splitlines()}
+    return "vaapi" in hwaccels and " scale_vaapi " in _ffmpeg_probe("-filters")
 
 
 def _run(args: list[str], *, what: str, capture: bool = False) -> subprocess.CompletedProcess:
@@ -103,9 +124,12 @@ def probe(path: Path) -> MediaInfo:
 
     duration = _duration(data, video)
     rotation = _rotation(video)
-    width, height = int(video.get("width") or 0), int(video.get("height") or 0)
+    stored_width, stored_height = int(video.get("width") or 0), int(video.get("height") or 0)
+    width, height = stored_width, stored_height
     if rotation in (90, 270):
         width, height = height, width
+    fps = _fps(video)
+    nb_frames = _nb_frames(video, duration, fps)
     return MediaInfo(
         duration_seconds=duration,
         width=width,
@@ -113,7 +137,36 @@ def probe(path: Path) -> MediaInfo:
         has_audio=audio,
         is_hdr=video.get("color_transfer") in HDR_TRANSFERS,
         rotation=rotation,
+        fps=fps,
+        nb_frames=nb_frames,
+        stored_width=stored_width,
+        stored_height=stored_height,
     )
+
+
+def _fps(video: dict) -> Fraction | None:
+    raw = video.get("r_frame_rate")
+    if not raw:
+        return None
+    try:
+        rate = Fraction(str(raw))
+    except (ValueError, ZeroDivisionError):
+        return None
+    return rate if rate > 0 else None
+
+
+def _nb_frames(video: dict, duration: float, fps: Fraction | None) -> int | None:
+    raw = video.get("nb_frames")
+    if raw is not None:
+        try:
+            count = int(raw)
+        except (TypeError, ValueError):
+            count = 0
+        if count > 0:
+            return count
+    if fps is not None and duration > 0:
+        return round(duration * float(fps))
+    return None
 
 
 def _duration(data: dict, video: dict) -> float:

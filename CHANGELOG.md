@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.4.0 - 2026-12-13
+
+### Added
+
+- Linux VAAPI hardware-accelerated scene decode (`scene_hwaccel` set to `none`, `auto`, or
+  `vaapi`, `vaapi_device`, and `scene_detect_width` capped without upscaling) using an `ffmpeg`
+  `scale_vaapi` and `hwdownload` NV12 pipe with rotation support, truncated-stream detection,
+  automatic CPU OpenCV fallback, and `doctor` readiness reporting.
+- Parallel visual indexing (`index --workers`, `IMMICH_MOMENTS_INDEX_WORKERS`), deterministic
+  CRC32 sharding (`index --shard INDEX/TOTAL`, `IMMICH_MOMENTS_SHARD`), and `--skip-discover`
+  with upfront validation against `--prune` and `--reindex`, serialized SQLite/vector writes,
+  thread-safe Immich request throttling, and SQLite `timeout=30.0` with `PRAGMA busy_timeout=30000`.
+
+### Fixed
+
+- Pin `av<19` in package dependencies because `faster-whisper` 1.2.1 passes
+  `metadata_errors="ignore"`, which was removed in PyAV 19.
+
 ## 1.3.2 - 2026-11-24
 
 ### Added

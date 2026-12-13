@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import threading
 from pathlib import Path
 
 import httpx
@@ -328,3 +330,36 @@ def test_album_members_are_asked_for_in_whichever_shape_the_server_takes(
         assert seen[-1]["albumIds"] == ["al1"]
     else:
         assert seen[-1]["filter"]["albumIds"] == {"any": ["al1"]}
+
+
+def test_throttle_is_thread_safe_across_concurrent_requests(
+    config: Config, monkeypatch: pytest.MonkeyPatch, no_backoff_sleep: list[float]
+) -> None:
+    now = 100.0
+
+    def fake_monotonic() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        no_backoff_sleep.append(seconds)
+        now += seconds
+
+    monkeypatch.setattr("immich_moments.immich.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("immich_moments.immich.time.sleep", fake_sleep)
+    config.min_request_interval = 0.05
+
+    barrier = threading.Barrier(4)
+    with client(config, lambda _r: json_response(RECORDED["server_version"])) as immich:
+
+        def call() -> None:
+            barrier.wait(timeout=5)
+            immich.server_version()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            for future in [pool.submit(call) for _ in range(4)]:
+                future.result()
+
+    assert len(no_backoff_sleep) == 3
+    assert all(delay == pytest.approx(0.05) for delay in no_backoff_sleep)
+    assert now == pytest.approx(100.15)

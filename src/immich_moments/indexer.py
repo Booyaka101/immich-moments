@@ -7,15 +7,19 @@ never has to download an original a second time.
 
 from __future__ import annotations
 
+import concurrent.futures
+import itertools
 import logging
 import tempfile
+import threading
 import time
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .config import Config
+from .config import Config, parse_shard
 from .errors import AssetUnavailable, ConfigError, MediaError, MomentsError
 from .faces import PeopleIndex, faces_in_frame, load_people_index, refresh_people_refs, rematch_faces
 from .immich import ImmichClient
@@ -29,6 +33,14 @@ log = logging.getLogger(__name__)
 
 # phase, this asset's position, how many are pending, its file name.
 Progress = Callable[[str, int, int, str], None]
+
+
+def in_shard(asset_id: str, shard: tuple[int, int] | None) -> bool:
+    """Whether `asset_id` belongs to `shard` (index, total), or True when unsharded."""
+    if shard is None:
+        return True
+    index, total = shard
+    return (zlib.crc32(asset_id.encode("utf-8")) % total) == index
 
 
 @dataclass
@@ -80,6 +92,7 @@ class Indexer:
         self.immich = immich
         self.ml = ml
         self.say: Progress = progress or (lambda *_: None)
+        self._lock = threading.Lock()
 
     # ---- phases ----------------------------------------------------------
 
@@ -153,31 +166,87 @@ class Indexer:
         )
         return matched, rematched
 
-    def visual_pass(self, report: IndexReport, labels: LabelIndex, limit: int | None = None) -> None:
+    def visual_pass(
+        self,
+        report: IndexReport,
+        labels: LabelIndex,
+        limit: int | None = None,
+        *,
+        workers: int = 1,
+        shard: tuple[int, int] | None = None,
+    ) -> None:
         people = load_people_index(self.store)
-        pending = self.store.assets_needing("visual")[: limit or None]
+        pending = [asset for asset in self.store.assets_needing("visual") if in_shard(asset["id"], shard)][
+            : limit or None
+        ]
         timing = report.timing("visual")
-        for position, asset in enumerate(pending, start=1):
-            self.say("visual", position, len(pending), asset["original_file_name"])
-            started = time.monotonic()
+        if not pending:
+            return
+        total = len(pending)
+        if workers <= 1:
+            for position, asset in enumerate(pending, start=1):
+                self.say("visual", position, total, asset["original_file_name"])
+                self._run_visual_asset(
+                    asset["id"], asset["original_file_name"], labels, people, report, timing
+                )
+            return
+
+        counter = itertools.count(1)
+
+        def worker(asset) -> None:
+            with self._lock:
+                position = next(counter)
+                self.say("visual", position, total, asset["original_file_name"])
+            self._run_visual_asset(asset["id"], asset["original_file_name"], labels, people, report, timing)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(worker, asset) for asset in pending]
             try:
-                scenes = self._index_one_visual(asset["id"], labels, people)
-            except AssetUnavailable as exc:
-                log.warning("%s", exc)
-                self.store.set_asset_status(asset["id"], "unavailable", str(exc))
-                report.unavailable.append(asset["original_file_name"])
-                continue
-            except (MediaError, MomentsError) as exc:
-                log.warning("%s: %s", asset["original_file_name"], exc)
-                self.store.set_asset_status(asset["id"], "failed", str(exc))
-                report.failed.append((asset["original_file_name"], str(exc)))
-                continue
-            timing.seconds += time.monotonic() - started
+                for future in concurrent.futures.as_completed(futures):
+                    future.result()
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                raise
+
+    def _run_visual_asset(
+        self,
+        asset_id: str,
+        file_name: str,
+        labels: LabelIndex,
+        people: PeopleIndex,
+        report: IndexReport,
+        timing: PhaseTiming,
+    ) -> None:
+        started = time.monotonic()
+        try:
+            scenes = self._index_one_visual(asset_id, labels, people)
+        except AssetUnavailable as exc:
+            log.warning("%s", exc)
+            with self._lock:
+                self.store.set_asset_status(asset_id, "unavailable", str(exc))
+                report.unavailable.append(file_name)
+            return
+        except (MediaError, MomentsError) as exc:
+            log.warning("%s: %s", file_name, exc)
+            with self._lock:
+                self.store.set_asset_status(asset_id, "failed", str(exc))
+                report.failed.append((file_name, str(exc)))
+            return
+        elapsed = time.monotonic() - started
+        with self._lock:
+            timing.seconds += elapsed
             timing.assets += 1
             report.visual_indexed += 1
             report.scenes += scenes
 
-    def audio_pass(self, report: IndexReport, limit: int | None = None) -> None:
+    def audio_pass(
+        self,
+        report: IndexReport,
+        limit: int | None = None,
+        *,
+        shard: tuple[int, int] | None = None,
+    ) -> None:
         from .transcribe import Transcriber
 
         needing = self.store.assets_needing("audio")
@@ -185,7 +254,7 @@ class Indexer:
         # The visual pass writes the 16 kHz sidecar while it already has the video open, so
         # `--phase audio` has nothing to read for a video that has never had one.
         report.speech_needs_visual = len(ready) < len(needing)
-        pending = ready[: limit or None]
+        pending = [asset for asset in ready if in_shard(asset["id"], shard)][: limit or None]
         if not pending:
             return
         transcriber = Transcriber(self.config)
@@ -224,13 +293,17 @@ class Indexer:
         with tempfile.TemporaryDirectory(prefix="immich-moments-") as workdir:
             original = self.immich.download_original(asset_id, Path(workdir) / f"{asset_id}.bin")
             info = probe(original)
-            self.store.set_media_info(asset_id, info.duration_seconds, info.has_audio)
+            with self._lock:
+                self.store.set_media_info(asset_id, info.duration_seconds, info.has_audio)
             cut_list = detect_scenes(
                 original,
                 info,
                 threshold=self.config.scene_threshold,
                 min_seconds=self.config.min_scene_seconds,
                 max_seconds=self.config.max_scene_seconds,
+                hwaccel=self.config.scene_hwaccel,
+                vaapi_device=self.config.vaapi_device,
+                detect_width=self.config.scene_detect_width,
             )
             records: list[SceneRecord] = []
             for scene in cut_list:
@@ -263,8 +336,9 @@ class Indexer:
             if info.has_audio:
                 extract_audio(original, self.config.audio_dir / f"{asset_id}.flac")
 
-        vectors = self.store.vectors()
-        self.store.replace_scenes(asset_id, records, vectors, indexed_at=_now())
+        with self._lock:
+            vectors = self.store.vectors()
+            self.store.replace_scenes(asset_id, records, vectors, indexed_at=_now())
         return len(records)
 
     def _index_one_audio(self, asset_id: str, transcriber) -> int | None:
@@ -308,20 +382,33 @@ def run_index(
     labels_path: Path | None,
     reindex: bool,
     prune: bool = False,
+    workers: int | None = None,
+    shard: tuple[int, int] | None = None,
+    skip_discover: bool = False,
     progress: Progress | None = None,
 ) -> IndexReport:
+    effective_shard = parse_shard(config.shard) if shard is None else shard
+    if effective_shard is not None and (prune or reindex):
+        raise ConfigError("--shard cannot be combined with --prune or --reindex.")
+    if skip_discover and prune:
+        raise ConfigError("--skip-discover cannot be combined with --prune.")
+    effective_workers = config.index_workers if workers is None else workers
+    if effective_workers < 1:
+        raise ConfigError(f"index_workers must be at least 1, got {effective_workers}")
+
     indexer = Indexer(config, store, immich, ml, progress=progress)
     report = IndexReport()
 
-    started = time.monotonic()
-    report.discovered, report.pruned = indexer.discover(since, limit, prune=prune)
-    report.timing("discover").seconds = time.monotonic() - started
-    report.timing("discover").assets = report.discovered
+    if not skip_discover:
+        started = time.monotonic()
+        report.discovered, report.pruned = indexer.discover(since, limit, prune=prune)
+        report.timing("discover").seconds = time.monotonic() - started
+        report.timing("discover").assets = report.discovered
 
-    started = time.monotonic()
-    report.albums = indexer.refresh_albums()
-    report.timing("albums").seconds = time.monotonic() - started
-    report.timing("albums").assets = report.albums
+        started = time.monotonic()
+        report.albums = indexer.refresh_albums()
+        report.timing("albums").seconds = time.monotonic() - started
+        report.timing("albums").assets = report.albums
 
     if "visual" in phases:
         started = time.monotonic()
@@ -335,10 +422,10 @@ def run_index(
             labels_path=labels_path,
             min_zscore=config.label_min_zscore,
         )
-        indexer.visual_pass(report, labels, limit)
+        indexer.visual_pass(report, labels, limit, workers=effective_workers, shard=effective_shard)
 
     if "audio" in phases:
-        indexer.audio_pass(report, limit)
+        indexer.audio_pass(report, limit, shard=effective_shard)
 
     if reindex:
         _prune_thumbnails(config, store)

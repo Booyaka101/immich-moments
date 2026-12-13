@@ -26,13 +26,13 @@ from rich.progress import (
 from rich.table import Table
 
 from . import __version__
-from .config import Config, load_config
+from .config import Config, load_config, parse_shard
 from .errors import ConfigError, MomentsError, StorageError
 from .faces import pad_thumbnail
 from .immich import ImmichClient
 from .indexer import Indexer, run_index
 from .labels import build_label_index
-from .media import ffmpeg_path, ffprobe_path, has_zscale
+from .media import ffmpeg_path, ffprobe_path, has_vaapi, has_zscale
 from .ml import MLClient
 from .search import Filters, Hit, date_range, nothing_close, resolve_albums, resolve_people
 from .search import search as run_search
@@ -99,7 +99,7 @@ def _clients(config: Config) -> tuple[ImmichClient, MLClient, str, str]:
 BAD = "[red]!![/]"
 
 
-def _ffmpeg_rows() -> list[tuple[str, str, str]]:
+def _ffmpeg_rows(config: Config | None = None) -> list[tuple[str, str, str]]:
     """The one prerequisite that is not a Python dependency, so the one most likely missing.
 
     Without it every other check passes and the first index run is what tells you.
@@ -118,6 +118,17 @@ def _ffmpeg_rows() -> list[tuple[str, str, str]]:
                 "flat washed out colours CLIP then sees",
             )
         )
+    if config is not None and config.scene_hwaccel != "none":
+        if has_vaapi(config.vaapi_device):
+            rows.append(("[green]OK[/]", "Scene decode", f"VAAPI ready on {config.vaapi_device}"))
+        else:
+            rows.append(
+                (
+                    "[yellow]--[/]",
+                    "Scene decode",
+                    f"VAAPI unavailable on {config.vaapi_device}; using CPU OpenCV fallback",
+                )
+            )
     return rows
 
 
@@ -131,7 +142,7 @@ def doctor(
     table = Table(show_header=False, box=None, pad_edge=False)
     ok = True
 
-    rows = _ffmpeg_rows()
+    rows = _ffmpeg_rows(config)
     for row in rows:
         table.add_row(*row)
     if any(row[0] == BAD for row in rows):
@@ -257,6 +268,18 @@ def index(
             "--fail-on-error", help="Exit 1 after finishing if any video failed or was unavailable."
         ),
     ] = False,
+    workers: Annotated[
+        int | None,
+        typer.Option("--workers", min=1, help="Concurrent visual indexing workers."),
+    ] = None,
+    shard: Annotated[
+        str | None,
+        typer.Option("--shard", help="Only process shard INDEX/TOTAL (e.g. 0/4)."),
+    ] = None,
+    skip_discover: Annotated[
+        bool,
+        typer.Option("--skip-discover", help="Skip library discovery and album refresh."),
+    ] = False,
     config_path: ConfigOption = None,
     verbose: VerboseOption = False,
 ) -> None:
@@ -266,11 +289,18 @@ def index(
         raise ConfigError(
             "--prune has to walk the whole library, so it cannot take --limit or a --since date."
         )
+    if skip_discover and (prune or reindex):
+        raise ConfigError("--skip-discover cannot be combined with --prune or --reindex.")
+    if shard is not None and shard.strip() and (prune or reindex):
+        raise ConfigError("--shard cannot be combined with --prune or --reindex.")
 
     preview = prune and dry_run
     if preview and (reindex or write_back):
         raise ConfigError("A prune preview cannot be combined with --reindex or --write-back.")
-    config = _setup(config_path, verbose, ensure_dirs=not preview)
+    config = _setup(config_path, verbose, ensure_dirs=not preview, index_workers=workers, shard=shard)
+    parsed_shard = parse_shard(config.shard)
+    if parsed_shard is not None and (prune or reindex):
+        raise ConfigError("--shard cannot be combined with --prune or --reindex.")
     if preview:
         _preview_prune(config)
         return
@@ -295,6 +325,9 @@ def index(
                 labels_path=labels,
                 reindex=reindex,
                 prune=prune,
+                workers=config.index_workers,
+                shard=parsed_shard,
+                skip_discover=skip_discover,
                 progress=report_progress,
             )
         _print_report(report)
