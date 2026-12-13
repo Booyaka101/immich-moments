@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import random
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -38,6 +39,7 @@ class ImmichClient:
         config.require_credentials()
         self.config = config
         self._last_request = 0.0
+        self._throttle_lock = threading.Lock()
         self.client = httpx.Client(
             base_url=config.api_base,
             headers={
@@ -66,9 +68,11 @@ class ImmichClient:
         gap = self.config.min_request_interval
         if gap <= 0:
             return
-        wait = gap - (time.monotonic() - self._last_request)
-        if wait > 0:
-            time.sleep(wait)
+        with self._throttle_lock:
+            wait = gap - (time.monotonic() - self._last_request)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_request = time.monotonic()
 
     def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         """Send one request, retrying 429/5xx and connection errors with backoff."""
@@ -77,7 +81,6 @@ class ImmichClient:
             self._throttle()
             try:
                 response = self.client.request(method, url, **kwargs)
-                self._last_request = time.monotonic()
             except httpx.TimeoutException as exc:
                 last_error = f"timed out after {self.config.request_timeout:g}s ({exc.__class__.__name__})"
             except httpx.TransportError as exc:
@@ -270,7 +273,6 @@ class ImmichClient:
             with self.client.stream(
                 "GET", url, timeout=httpx.Timeout(self.config.download_timeout)
             ) as response:
-                self._last_request = time.monotonic()
                 if response.status_code in (404, 410):
                     raise AssetUnavailable(
                         f"original for {asset_id} is not available (HTTP {response.status_code})"

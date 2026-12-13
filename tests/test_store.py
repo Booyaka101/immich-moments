@@ -531,3 +531,9 @@ def test_albums_ignore_assets_the_index_has_never_seen(store: Store) -> None:
     assert store.replace_albums([("a1", "al1", "Holiday"), ("photo9", "al2", "Wallpapers")]) == 1
 
     assert [row["name"] for row in store.albums_in_index()] == ["Holiday"]
+
+
+def test_store_sets_thirty_second_busy_timeout_on_write_and_read_only(store: Store, config: Config) -> None:
+    assert store.db.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+    with Store(config, read_only=True) as reader:
+        assert reader.db.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
