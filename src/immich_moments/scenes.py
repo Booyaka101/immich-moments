@@ -178,7 +178,7 @@ class _DownscaledPipeStream(VideoStream):
             return False
         raw = _read_exact(self._proc.stdout, self._frame_bytes)
         if raw is None:
-            self._finish_eof()
+            self.close(terminate=False)
             return False
         self._frame_number += 1
         if not decode:
@@ -200,46 +200,25 @@ class _DownscaledPipeStream(VideoStream):
     def seek(self, target) -> None:
         raise SeekError("VAAPI pipe stream is not seekable")
 
-    def _finish_eof(self) -> None:
+    def close(self, *, terminate: bool = True) -> None:
         proc = self._proc
         if proc is None:
             return
         self._proc = None
+        waited = False
         try:
             if proc.stdout is not None:
                 with contextlib.suppress(OSError, ValueError):
                     proc.stdout.close()
-            if proc.stderr is not None:
-                try:
-                    self._stderr_text = proc.stderr.read().decode("utf-8", "replace")
-                except (OSError, ValueError):
-                    pass
-                finally:
-                    with contextlib.suppress(OSError, ValueError):
-                        proc.stderr.close()
-        finally:
+            if terminate and proc.poll() is None:
+                proc.terminate()
             try:
                 proc.wait(timeout=5)
+                waited = True
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-            self.returncode = proc.returncode
-
-    def close(self) -> None:
-        proc = self._proc
-        if proc is None:
-            return
-        self._proc = None
-        try:
-            if proc.stdout is not None:
-                with contextlib.suppress(OSError, ValueError):
-                    proc.stdout.close()
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+                waited = True
             if proc.stderr is not None:
                 try:
                     if not self._stderr_text:
@@ -250,7 +229,8 @@ class _DownscaledPipeStream(VideoStream):
                     with contextlib.suppress(OSError, ValueError):
                         proc.stderr.close()
         finally:
-            proc.wait()
+            if not waited:
+                proc.wait()
             self.returncode = proc.returncode
 
 
