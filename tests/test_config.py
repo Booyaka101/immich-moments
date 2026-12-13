@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from immich_moments.config import DEFAULT_ML_URL, Config, load_config
+from immich_moments.config import DEFAULT_ML_URL, Config, load_config, parse_shard
 from immich_moments.errors import ConfigError
 
 
@@ -238,3 +238,30 @@ def test_scene_hwaccel_rejects_unknown_mode_and_empty_vaapi_device() -> None:
     with pytest.raises(ConfigError, match="scene_detect_width"):
         load_config(overrides={"scene_detect_width": -1})
     assert load_config(overrides={"scene_hwaccel": "auto", "vaapi_device": ""}).vaapi_device == ""
+
+
+def test_index_workers_and_shard_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("IMMICH_MOMENTS_INDEX_WORKERS", "4")
+    monkeypatch.setenv("IMMICH_MOMENTS_SHARD", "1/4")
+    config = load_config()
+    assert config.index_workers == 4
+    assert config.shard == "1/4"
+
+
+def test_parse_shard_accepts_empty_and_valid_specs() -> None:
+    assert parse_shard("") is None
+    assert parse_shard("   ") is None
+    assert parse_shard("0/1") == (0, 1)
+    assert parse_shard("2/4") == (2, 4)
+
+
+@pytest.mark.parametrize("bad", ["0", "1/2/3", "a/2", "1/b", "-1/4", "4/4", "5/4", "0/0", "0/-1"])
+def test_parse_shard_rejects_invalid_specs(bad: str) -> None:
+    with pytest.raises(ConfigError, match="shard"):
+        parse_shard(bad)
+
+
+@pytest.mark.parametrize(("name", "value"), [("index_workers", 0), ("index_workers", -2), ("shard", "2/2")])
+def test_invalid_indexing_config_values_are_rejected(name: str, value: object) -> None:
+    with pytest.raises(ConfigError, match=name):
+        load_config(overrides={name: value})

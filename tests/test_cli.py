@@ -657,3 +657,71 @@ def test_a_library_too_empty_to_measure_makes_no_claim(
 
     assert code == 0
     assert "looks much like that" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["index", "--shard", "0/2", "--prune"],
+        ["index", "--shard", "0/2", "--reindex"],
+        ["index", "--skip-discover", "--prune"],
+        ["index", "--skip-discover", "--reindex"],
+    ],
+)
+def test_shard_and_skip_discover_reject_prune_and_reindex_before_connecting(
+    args: list[str], monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("incompatible index flags must fail before connecting")
+
+    monkeypatch.setattr(cli_module, "_clients", unexpected)
+    code, _ = run(*args, monkeypatch=monkeypatch)
+    assert code == ConfigError.exit_code
+    assert "cannot be combined" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", ["--prune", "--reindex"])
+def test_env_shard_also_rejects_prune_and_reindex_before_connecting(
+    flag: str, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("env shard with incompatible flags must fail before connecting")
+
+    monkeypatch.setenv("IMMICH_MOMENTS_SHARD", "0/2")
+    monkeypatch.setattr(cli_module, "_clients", unexpected)
+    code, _ = run("index", flag, monkeypatch=monkeypatch)
+    assert code == ConfigError.exit_code
+    assert "cannot be combined" in capsys.readouterr().err
+
+
+def test_invalid_workers_and_shard_cli_flags_fail_before_connecting(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("invalid workers/shard must fail before connecting")
+
+    monkeypatch.setattr(cli_module, "_clients", unexpected)
+    result = runner.invoke(app, ["index", "--workers", "0"])
+    assert result.exit_code == 2
+    assert "Invalid value" in result.output
+
+    code, _ = run("index", "--shard", "4/4", monkeypatch=monkeypatch)
+    assert code == ConfigError.exit_code
+    assert "shard" in capsys.readouterr().err
+
+
+def test_index_cli_forwards_workers_shard_and_skip_discover(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_clients(monkeypatch)
+    monkeypatch.setattr(StubClient, "embed_text", lambda _self, _text: unit(1), raising=False)
+    seen: dict = {}
+
+    def capture(*_args, **kwargs):
+        seen.update(kwargs)
+        return IndexReport()
+
+    monkeypatch.setattr(cli_module, "run_index", capture)
+    result = runner.invoke(app, ["index", "--workers", "3", "--shard", "1/4", "--skip-discover"])
+    assert result.exit_code == 0, result.output
+    assert seen["workers"] == 3
+    assert seen["shard"] == (1, 4)
+    assert seen["skip_discover"] is True

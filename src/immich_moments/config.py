@@ -68,6 +68,10 @@ class Config:
     max_retries: int = 5
     min_request_interval: float = 0.0
 
+    # indexing
+    index_workers: int = 1
+    shard: str = ""
+
     # server
     host: str = "127.0.0.1"
     port: int = 8099
@@ -244,6 +248,27 @@ def _validate(config: Config) -> None:
         raise ConfigError("vaapi_device must be non-empty when scene_hwaccel is 'vaapi'")
     if not 1 <= config.port <= 65535:
         raise ConfigError(f"port must be between 1 and 65535, got {config.port}")
+    if config.index_workers < 1:
+        raise ConfigError(f"index_workers must be at least 1, got {config.index_workers}")
+    parse_shard(config.shard)
+
+
+def parse_shard(raw: str) -> tuple[int, int] | None:
+    """Parse an ``INDEX/TOTAL`` shard spec (0-indexed), or None when empty."""
+    text = raw.strip()
+    if not text:
+        return None
+    parts = text.split("/")
+    if len(parts) != 2:
+        raise ConfigError(f"shard must be INDEX/TOTAL (0 <= INDEX < TOTAL), got {raw!r}")
+    try:
+        index = int(parts[0])
+        total = int(parts[1])
+    except ValueError as exc:
+        raise ConfigError(f"shard must be INDEX/TOTAL (0 <= INDEX < TOTAL), got {raw!r}") from exc
+    if total < 1 or not 0 <= index < total:
+        raise ConfigError(f"shard must have 0 <= INDEX < TOTAL and TOTAL >= 1, got {raw!r}")
+    return index, total
 
 
 def _unwrap(annotation) -> type:
