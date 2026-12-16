@@ -802,8 +802,9 @@ def test_compact_cli_handles_missing_index_dry_run_and_compaction(
 
     preview = runner.invoke(app, ["compact", "--dry-run"])
     assert preview.exit_code == 0, preview.output
-    assert "1 dead row(s)" in preview.output
-    assert "No changes made." in preview.output
+    preview_text = " ".join(preview.output.split())
+    assert "1 dead row(s)" in preview_text
+    assert "No changes made." in preview_text
 
     compacted = runner.invoke(app, ["compact"])
     assert compacted.exit_code == 0, compacted.output

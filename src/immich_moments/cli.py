@@ -667,8 +667,9 @@ def compact(
     if dry_run:
         console.print(
             f"Compact preview: {result.reclaimed_rows} dead row(s) ({size_label}) would be reclaimed "
-            f"from {result.file_rows} total row(s). No changes made."
+            f"from {result.file_rows} total row(s)."
         )
+        console.print("No changes made.")
         return
     console.print(
         f"Compacted vector file: reclaimed {result.reclaimed_rows} dead row(s) ({size_label}), "
