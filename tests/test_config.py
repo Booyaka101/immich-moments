@@ -261,7 +261,14 @@ def test_parse_shard_rejects_invalid_specs(bad: str) -> None:
         parse_shard(bad)
 
 
-@pytest.mark.parametrize(("name", "value"), [("index_workers", 0), ("index_workers", -2), ("shard", "2/2")])
+@pytest.mark.parametrize(
+    ("name", "value"), [("index_workers", 0), ("index_workers", -2), ("shard", "2/2"), ("max_failures", -1)]
+)
 def test_invalid_indexing_config_values_are_rejected(name: str, value: object) -> None:
     with pytest.raises(ConfigError, match=name):
         load_config(overrides={name: value})
+
+
+def test_max_failures_zero_disables_retry_cap() -> None:
+    config = load_config(overrides={"max_failures": 0})
+    assert config.max_failures == 0

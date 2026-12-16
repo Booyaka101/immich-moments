@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,9 +13,9 @@ from pathlib import Path
 import numpy as np
 
 from .config import Config
-from .errors import DimensionMismatch, MomentsError
+from .errors import DimensionMismatch, MomentsError, StorageError
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS assets (
@@ -27,7 +28,8 @@ CREATE TABLE IF NOT EXISTS assets (
     visual_indexed_at  TEXT,
     audio_indexed_at   TEXT,
     status             TEXT NOT NULL DEFAULT 'pending',
-    error              TEXT
+    error              TEXT,
+    failure_count      INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS scenes (
@@ -137,6 +139,14 @@ class TranscriptRecord:
     text: str
 
 
+@dataclass(frozen=True, slots=True)
+class CompactResult:
+    live_rows: int
+    file_rows: int
+    reclaimed_rows: int
+    bytes_saved: int
+
+
 class VectorFile:
     """Append-only float32 matrix. Row indices are handed out by `append`."""
 
@@ -231,10 +241,13 @@ class Store:
         self._reclaim_orphan_vectors()
 
     def _migrate(self) -> None:
-        """Schema 1 kept no face embeddings, so those faces cannot be re-matched, only renamed."""
-        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(scene_faces)")}
-        if "embedding" not in columns:
+        """Apply additive schema migrations for older local indexes."""
+        face_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(scene_faces)")}
+        if "embedding" not in face_cols:
             self.db.execute("ALTER TABLE scene_faces ADD COLUMN embedding BLOB")
+        asset_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(assets)")}
+        if "failure_count" not in asset_cols:
+            self.db.execute("ALTER TABLE assets ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0")
 
     def _reclaim_orphan_vectors(self) -> None:
         """Recover an uncommitted tail without truncating another process's active append."""
@@ -323,7 +336,7 @@ class Store:
             db.execute("DELETE FROM people_refs")
             db.execute(
                 "UPDATE assets SET visual_indexed_at = NULL, audio_indexed_at = NULL, "
-                "status = 'pending', error = NULL"
+                "status = 'pending', error = NULL, failure_count = 0"
             )
             db.execute("DELETE FROM run_state WHERE key = 'visual_reference'")
             db.execute("INSERT INTO transcript_fts(transcript_fts) VALUES ('rebuild')")
@@ -349,10 +362,18 @@ class Store:
                 file_created_at    = excluded.file_created_at,
                 updated_at         = excluded.updated_at,
                 duration_seconds   = COALESCE(excluded.duration_seconds, assets.duration_seconds),
-                status             = CASE WHEN assets.status = 'unavailable' THEN
-                    CASE WHEN assets.visual_indexed_at IS NULL THEN 'pending' ELSE 'indexed' END
+                failure_count      = CASE WHEN assets.updated_at IS NOT excluded.updated_at
+                    THEN 0 ELSE assets.failure_count END,
+                status             = CASE
+                    WHEN assets.status = 'unavailable' THEN
+                        CASE WHEN assets.visual_indexed_at IS NULL THEN 'pending' ELSE 'indexed' END
+                    WHEN assets.status = 'failed' AND assets.updated_at IS NOT excluded.updated_at THEN
+                        CASE WHEN assets.visual_indexed_at IS NULL THEN 'pending' ELSE 'indexed' END
                     ELSE assets.status END,
-                error              = CASE WHEN assets.status = 'unavailable' THEN NULL ELSE assets.error END
+                error              = CASE
+                    WHEN assets.status = 'unavailable' THEN NULL
+                    WHEN assets.status = 'failed' AND assets.updated_at IS NOT excluded.updated_at THEN NULL
+                    ELSE assets.error END
             """,
             (asset_id, original_file_name, file_created_at, updated_at, duration_seconds),
         )
@@ -365,17 +386,32 @@ class Store:
         )
 
     def set_asset_status(self, asset_id: str, status: str, error: str | None = None) -> None:
+        if status == "failed":
+            self.db.execute(
+                "UPDATE assets SET status = ?, error = ?, failure_count = failure_count + 1 WHERE id = ?",
+                (status, error, asset_id),
+            )
+            return
         self.db.execute("UPDATE assets SET status = ?, error = ? WHERE id = ?", (status, error, asset_id))
 
     def asset(self, asset_id: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
 
-    def assets_needing(self, phase: str) -> list[sqlite3.Row]:
+    def assets_needing(self, phase: str, *, max_failures: int | None = None) -> list[sqlite3.Row]:
         column = {"visual": "visual_indexed_at", "audio": "audio_indexed_at"}[phase]
+        cap = self.config.max_failures if max_failures is None else max_failures
+        cap_clause = " AND failure_count < ?" if cap > 0 else ""
+        params = (cap,) if cap > 0 else ()
         return self.db.execute(
-            f"SELECT * FROM assets WHERE {column} IS NULL AND status != 'unavailable' "  # noqa: S608
-            "ORDER BY file_created_at DESC, id"
+            f"SELECT * FROM assets WHERE {column} IS NULL AND status != 'unavailable'{cap_clause} "  # noqa: S608
+            "ORDER BY file_created_at DESC, id",
+            params,
         ).fetchall()
+
+    def reset_failed(self) -> int:
+        """Reset failure counters on failed assets so the next pass retries them."""
+        cursor = self.db.execute("UPDATE assets SET failure_count = 0 WHERE status = 'failed'")
+        return cursor.rowcount
 
     def missing_assets(self, keep: Collection[str]) -> list[sqlite3.Row]:
         rows = self.db.execute("SELECT id, original_file_name FROM assets ORDER BY file_created_at")
@@ -391,12 +427,15 @@ class Store:
                 db.execute("DELETE FROM run_state WHERE key = 'visual_reference'")
         return gone
 
-    def problem_assets(self) -> list[sqlite3.Row]:
-        """Assets whose last run left an error, so `doctor` can say what is missing and why."""
-        return self.db.execute(
-            "SELECT original_file_name, status, error FROM assets "
-            "WHERE status IN ('failed', 'unavailable') ORDER BY file_created_at"
-        ).fetchall()
+    def problem_assets(self, *, limit: int | None = None) -> list[sqlite3.Row]:
+        """Assets whose last run left an error, so `doctor` and `/api/overview` can report them."""
+        sql = (
+            "SELECT id AS asset_id, original_file_name, status, error FROM assets "
+            "WHERE status IN ('failed', 'unavailable') ORDER BY file_created_at, id"
+        )
+        if limit is not None:
+            return self.db.execute(f"{sql} LIMIT ?", (limit,)).fetchall()
+        return self.db.execute(sql).fetchall()
 
     def indexed_asset_ids(self) -> list[str]:
         """Assets with a visual index, oldest first, which is what write-back walks."""
@@ -419,10 +458,218 @@ class Store:
                    (SELECT COUNT(*) FROM people_refs)                                AS people,
                    (SELECT COUNT(*) FROM assets WHERE visual_indexed_at IS NOT NULL) AS visual_done,
                    (SELECT COUNT(*) FROM assets WHERE audio_indexed_at IS NOT NULL)  AS audio_done,
+                   (SELECT COUNT(*) FROM assets
+                    WHERE visual_indexed_at IS NULL
+                      AND status NOT IN ('unavailable', 'failed'))                   AS pending_visual,
+                   (SELECT COUNT(*) FROM assets
+                    WHERE audio_indexed_at IS NULL
+                      AND status NOT IN ('unavailable', 'failed'))                   AS pending_audio,
+                   (SELECT COUNT(*) FROM assets WHERE status = 'failed')             AS failed,
                    (SELECT COUNT(*) FROM assets WHERE status = 'unavailable')        AS unavailable
             """
         ).fetchone()
         return dict(one)
+
+    def overview(self, *, limit: int = 12, recent_limit: int = 8) -> dict:
+        """Library summary, recent videos, and health problems for `/api/overview`."""
+        counts = self.counts()
+        label_rows = self.db.execute(
+            "SELECT label, COUNT(*) AS scenes FROM scenes "
+            "WHERE label IS NOT NULL AND label <> '' "
+            "GROUP BY label ORDER BY scenes DESC, label LIMIT ?",
+            (limit,),
+        ).fetchall()
+        recent_assets = self.db.execute(
+            "SELECT id, original_file_name, file_created_at, duration_seconds FROM assets "
+            "WHERE visual_indexed_at IS NOT NULL AND status != 'unavailable' "
+            "ORDER BY file_created_at DESC, id LIMIT ?",
+            (recent_limit,),
+        ).fetchall()
+        recent_videos = self._recent_video_entries(recent_assets)
+        return {
+            "counts": counts,
+            "top_people": [
+                {"name": row["name"], "scenes": row["scenes"]} for row in self.people_in_index()[:limit]
+            ],
+            "top_albums": [
+                {"name": row["name"], "videos": row["videos"]} for row in self.albums_in_index()[:limit]
+            ],
+            "top_labels": [{"label": row["label"], "scenes": row["scenes"]} for row in label_rows],
+            "recent_videos": recent_videos,
+            "health": {
+                "pending_visual": counts["pending_visual"],
+                "pending_audio": counts["pending_audio"],
+                "failed": counts["failed"],
+                "unavailable": counts["unavailable"],
+                "problems": [
+                    {
+                        "asset_id": row["asset_id"],
+                        "file_name": row["original_file_name"],
+                        "status": row["status"],
+                        "error": row["error"],
+                    }
+                    for row in self.problem_assets(limit=20)
+                ],
+            },
+        }
+
+    def _recent_video_entries(self, recent_assets: Sequence[sqlite3.Row]) -> list[dict]:
+        if not recent_assets:
+            return []
+        asset_ids = [row["id"] for row in recent_assets]
+        placeholders = ",".join("?" * len(asset_ids))
+        scene_rows = self.db.execute(
+            f"SELECT id, asset_id, idx, label, thumb_path FROM scenes "  # noqa: S608
+            f"WHERE asset_id IN ({placeholders}) ORDER BY asset_id, idx ASC",
+            tuple(asset_ids),
+        ).fetchall()
+        scene_counts: dict[str, int] = {}
+        first_scene: dict[str, sqlite3.Row] = {}
+        for s in scene_rows:
+            aid = s["asset_id"]
+            scene_counts[aid] = scene_counts.get(aid, 0) + 1
+            if aid not in first_scene:
+                first_scene[aid] = s
+        seg_rows = self.db.execute(
+            f"SELECT asset_id, COUNT(*) AS n FROM transcript_segments "  # noqa: S608
+            f"WHERE asset_id IN ({placeholders}) GROUP BY asset_id",
+            tuple(asset_ids),
+        ).fetchall()
+        seg_counts = {row["asset_id"]: int(row["n"]) for row in seg_rows}
+        entries: list[dict] = []
+        for asset in recent_assets:
+            aid = asset["id"]
+            lead = first_scene.get(aid)
+            dur = asset["duration_seconds"]
+            entries.append(
+                {
+                    "asset_id": aid,
+                    "file_name": asset["original_file_name"],
+                    "file_created_at": asset["file_created_at"],
+                    "duration_seconds": round(float(dur), 2) if dur is not None else None,
+                    "duration": format_timestamp(dur) if dur is not None else None,
+                    "scenes": scene_counts.get(aid, 0),
+                    "segments": seg_counts.get(aid, 0),
+                    "label": lead["label"] if lead is not None else None,
+                    "thumb": f"/thumbs/{lead['thumb_path']}" if lead and lead["thumb_path"] else None,
+                    "first_scene_id": int(lead["id"]) if lead is not None else None,
+                    "immich_url": immich_asset_url(self.config.browser_url, aid),
+                }
+            )
+        return entries
+
+    def asset_detail(self, asset_id: str) -> dict | None:
+        """Full scene timeline, faces, albums, and transcript for one indexed video."""
+        row = self.asset(asset_id)
+        if row is None or row["status"] == "unavailable":
+            return None
+        album_rows = self.db.execute(
+            "SELECT album_name FROM asset_albums WHERE asset_id = ? ORDER BY album_name ASC",
+            (asset_id,),
+        ).fetchall()
+        scenes = self.scenes_for(asset_id)
+        faces = self.faces_for_scenes([int(s["id"]) for s in scenes])
+        segments = self.transcript_for(asset_id)
+        dur = row["duration_seconds"]
+        return {
+            "asset_id": row["id"],
+            "file_name": row["original_file_name"],
+            "file_created_at": row["file_created_at"],
+            "duration_seconds": round(float(dur), 2) if dur is not None else None,
+            "duration": format_timestamp(dur) if dur is not None else None,
+            "has_audio": None if row["has_audio"] is None else bool(row["has_audio"]),
+            "status": row["status"],
+            "visual_indexed_at": row["visual_indexed_at"],
+            "audio_indexed_at": row["audio_indexed_at"],
+            "albums": [a["album_name"] for a in album_rows],
+            "video_url": f"/api/videos/{asset_id}",
+            "subtitles_url": f"/api/assets/{asset_id}/subtitles.vtt",
+            "immich_url": immich_asset_url(self.config.browser_url, asset_id),
+            "scenes": [
+                {
+                    "scene_id": int(s["id"]),
+                    "scene_index": int(s["idx"]),
+                    "start_seconds": round(float(s["start_seconds"]), 2),
+                    "end_seconds": round(float(s["end_seconds"]), 2),
+                    "timestamp": format_timestamp(float(s["start_seconds"])),
+                    "duration": format_timestamp(float(s["end_seconds"]) - float(s["start_seconds"])),
+                    "label": s["label"],
+                    "label_score": round(float(s["label_score"]), 3)
+                    if s["label_score"] is not None
+                    else None,
+                    "people": unique_names([f["person_name"] for f in faces.get(int(s["id"]), [])]),
+                    "thumb": f"/thumbs/{s['thumb_path']}" if s["thumb_path"] else None,
+                }
+                for s in scenes
+            ],
+            "transcript_segments": [
+                {
+                    "id": int(seg["id"]),
+                    "scene_id": int(seg["scene_id"]) if seg["scene_id"] is not None else None,
+                    "start_seconds": round(float(seg["start_seconds"]), 2),
+                    "end_seconds": round(float(seg["end_seconds"]), 2),
+                    "timestamp": format_timestamp(float(seg["start_seconds"])),
+                    "text": seg["text"],
+                }
+                for seg in segments
+            ],
+        }
+
+    def compact_vectors(self, *, dry_run: bool = False) -> CompactResult:
+        """Drop dead rows left by `--prune` or re-indexes from `vectors.f32` atomically."""
+        with self.transaction() as db:
+            stored_dim = self.get_state("vector_dim")
+            if stored_dim is None or not self.config.vectors_path.exists():
+                return CompactResult(live_rows=0, file_rows=0, reclaimed_rows=0, bytes_saved=0)
+            dim = int(stored_dim)
+            file_rows = VectorFile(self.config.vectors_path, dim).rows
+            scenes = db.execute(
+                "SELECT id, vector_row FROM scenes "
+                "WHERE vector_row IS NOT NULL ORDER BY vector_row ASC, id ASC"
+            ).fetchall()
+            for scene in scenes:
+                vrow = int(scene["vector_row"])
+                if vrow < 0 or vrow >= file_rows:
+                    raise StorageError(
+                        f"scene {scene['id']} points to vector row {vrow}, outside {file_rows} row(s)"
+                    )
+            live_rows = len(scenes)
+            already_compact = live_rows == file_rows and all(
+                int(scene["vector_row"]) == idx for idx, scene in enumerate(scenes)
+            )
+            if already_compact:
+                return CompactResult(
+                    live_rows=live_rows, file_rows=file_rows, reclaimed_rows=0, bytes_saved=0
+                )
+
+            stride = dim * 4
+            reclaimed_rows = file_rows - live_rows
+            bytes_saved = max(0, reclaimed_rows * stride)
+            if dry_run:
+                return CompactResult(
+                    live_rows=live_rows,
+                    file_rows=file_rows,
+                    reclaimed_rows=reclaimed_rows,
+                    bytes_saved=bytes_saved,
+                )
+
+            tmp_path = self.config.vectors_path.with_name(f"{self.config.vectors_path.name}.compact.tmp")
+            try:
+                _copy_live_vector_rows(self.config.vectors_path, tmp_path, scenes, stride)
+                os.replace(tmp_path, self.config.vectors_path)
+                db.executemany(
+                    "UPDATE scenes SET vector_row = ? WHERE id = ?",
+                    [(idx, int(scene["id"])) for idx, scene in enumerate(scenes)],
+                )
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            return CompactResult(
+                live_rows=live_rows,
+                file_rows=file_rows,
+                reclaimed_rows=reclaimed_rows,
+                bytes_saved=bytes_saved,
+            )
 
     # ---- scenes ----------------------------------------------------------
 
@@ -467,7 +714,8 @@ class Store:
                         ),
                     )
             db.execute(
-                "UPDATE assets SET visual_indexed_at = ?, status = 'indexed', error = NULL WHERE id = ?",
+                "UPDATE assets SET visual_indexed_at = ?, status = 'indexed', error = NULL, "
+                "failure_count = 0 WHERE id = ?",
                 (indexed_at, asset_id),
             )
         return scene_ids
@@ -583,13 +831,14 @@ class Store:
                 )
             db.execute(
                 "UPDATE assets SET audio_indexed_at = ?, has_audio = ?, "
-                "status = 'indexed', error = NULL WHERE id = ?",
+                "status = 'indexed', error = NULL, failure_count = 0 WHERE id = ?",
                 (indexed_at, int(has_audio), asset_id),
             )
 
     def transcript_for(self, asset_id: str) -> list[sqlite3.Row]:
         return self.db.execute(
-            "SELECT * FROM transcript_segments WHERE asset_id = ? ORDER BY start_seconds", (asset_id,)
+            "SELECT * FROM transcript_segments WHERE asset_id = ? ORDER BY start_seconds ASC, id ASC",
+            (asset_id,),
         ).fetchall()
 
     # ---- people ----------------------------------------------------------
@@ -621,6 +870,54 @@ class Store:
         keep = [r for r in rows if r["dim"] == dim]
         matrix = np.stack([np.frombuffer(r["vector"], dtype=np.float32) for r in keep])
         return [(r["person_id"], r["name"]) for r in keep], matrix
+
+
+def _copy_live_vector_rows(
+    src_path: Path, dst_path: Path, scenes: Sequence[sqlite3.Row], stride: int
+) -> None:
+    """Copy selected vector rows sequentially without `np.memmap`, avoiding Windows file locks."""
+    max_batch_rows = 4096
+    with src_path.open("rb") as src, dst_path.open("wb") as dst:
+        idx = 0
+        total = len(scenes)
+        while idx < total:
+            start_row = int(scenes[idx]["vector_row"])
+            run = 1
+            while (
+                idx + run < total
+                and run < max_batch_rows
+                and int(scenes[idx + run]["vector_row"]) == start_row + run
+            ):
+                run += 1
+            src.seek(start_row * stride)
+            expected = run * stride
+            chunk = src.read(expected)
+            if len(chunk) != expected:
+                raise StorageError(f"unexpected EOF reading {src_path} at row {start_row}")
+            dst.write(chunk)
+            idx += run
+        dst.flush()
+        os.fsync(dst.fileno())
+
+
+def format_timestamp(seconds: float) -> str:
+    total = int(max(seconds, 0.0))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours:d}:{minutes:02d}:{secs:02d}" if hours else f"{minutes:02d}:{secs:02d}"
+
+
+def immich_asset_url(base: str, asset_id: str) -> str:
+    return f"{base.rstrip('/')}/photos/{asset_id}"
+
+
+def unique_names(names: Iterable[str | None]) -> list[str]:
+    """Names in the order they were detected, once each, with the unnamed faces dropped."""
+    seen: list[str] = []
+    for name in names:
+        if name and name not in seen:
+            seen.append(name)
+    return seen
 
 
 def _blob(vector: np.ndarray | None) -> bytes | None:

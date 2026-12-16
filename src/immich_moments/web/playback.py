@@ -11,13 +11,18 @@ from fastapi import HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from starlette.background import BackgroundTask
 
+ASSET_ID_RE = re.compile(r"[A-Za-z0-9-]+")
 FORWARD_HEADERS = ("content-type", "content-length", "content-range", "accept-ranges")
+
+
+def validate_asset_id(asset_id: str) -> None:
+    if not ASSET_ID_RE.fullmatch(asset_id):
+        raise HTTPException(status_code=404, detail="no such indexed video")
 
 
 async def play_video(request: Request, asset_id: str) -> Response:
     state = request.app.state
-    if not re.fullmatch(r"[A-Za-z0-9-]+", asset_id):
-        raise HTTPException(status_code=404, detail="no such indexed video")
+    validate_asset_id(asset_id)
     async with state.searching:
         asset = state.store.asset(asset_id)
         if asset is None or asset["status"] == "unavailable":

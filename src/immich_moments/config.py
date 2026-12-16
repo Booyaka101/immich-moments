@@ -71,6 +71,7 @@ class Config:
     # indexing
     index_workers: int = 1
     shard: str = ""
+    max_failures: int = 3
 
     # server
     host: str = "127.0.0.1"
@@ -237,6 +238,7 @@ def _validate(config: Config) -> None:
         "scene_detect_width",
         "label_min_zscore",
         "min_request_interval",
+        "max_failures",
     ):
         if getattr(config, name) < 0:
             raise ConfigError(f"{name} must be non-negative")

@@ -74,7 +74,7 @@ Immich's own compose file:
 ```yaml
 services:
   immich-moments:
-    image: ghcr.io/booyaka101/immich-moments:1.4.0
+    image: ghcr.io/booyaka101/immich-moments:1.5.0
     environment:
       IMMICH_URL: http://immich-server:2283
       IMMICH_PUBLIC_URL: http://localhost:2283   # where your browser reaches Immich
@@ -178,7 +178,9 @@ the index away and rebuilds it, which is also what a change of CLIP model needs.
 
 Indexing is best-effort by default: individual video failures are reported without failing the
 whole command. For cron jobs, use `immich-moments index --fail-on-error` to finish processing
-and then exit 1 if any video failed or was unavailable. A rediscovered unavailable asset becomes
+and then exit 1 if any video failed or was unavailable. Videos that fail `max_failures` times
+(default 3, `0` disables) are skipped on later runs until their Immich `updatedAt` timestamp
+changes or you run `immich-moments index --retry-failed`. A rediscovered unavailable asset becomes
 eligible for retry; use `--since all` when its restoration did not change its Immich timestamp.
 
 Run only one indexer per data directory. Stop the web server before `--reindex`, then restart it
@@ -215,6 +217,14 @@ downloading videos, or connecting to ML. Use the same Immich account you indexed
 pruning also treats videos that account can no longer see as missing.
 
 To apply the removals and continue with normal indexing:
+
+```
+$ immich-moments index --prune
+```
+
+Pruning removes rows from SQLite while leaving dead slots in `vectors.f32` so existing row
+indices stay valid; run `immich-moments compact` (or `--dry-run` first) to reclaim that space
+without touching Immich or ML.
 
 ```
 $ immich-moments index --prune
@@ -471,7 +481,9 @@ first. In the UI the two date boxes sit next to the who menu and live in the URL
 everything else.
 
 `--json` prints the same hits as the web API does, for piping into something else. `thumb` is
-the path `serve` exposes; the file itself is that name under `$DATA_DIR/thumbs`.
+the path `serve` exposes; the file itself is that name under `$DATA_DIR/thumbs`. Use `--per-video`
+to keep one top scene per video, `--offset` to page results, and `--sort oldest` when browsing
+without a query or `--like`.
 
 ```
 $ immich-moments search "where did you get that tape" --limit 1 --json
@@ -498,6 +510,26 @@ $ immich-moments search "where did you get that tape" --limit 1 --json
     "immich_url": "http://localhost:2283/photos/dc58afad-2843-4202-91bb-8b0ac95c72c4"
   }
 ]
+```
+
+### compact
+
+Reclaims dead rows left in `vectors.f32` after `index --prune` or partial re-indexes. Runs
+locally against the index with no Immich or ML connection.
+
+```
+$ immich-moments compact --dry-run
+$ immich-moments compact
+```
+
+### export
+
+Writes a video's indexed transcript as WebVTT (`.vtt`, default) or SubRip (`.srt`) from the
+local index without re-running Whisper.
+
+```
+$ immich-moments export <asset-id> --format vtt --output video.vtt
+$ immich-moments export <asset-id> --format srt
 ```
 
 ### relabel
@@ -682,6 +714,7 @@ command line flag wins over both.
 | `min_request_interval` | `IMMICH_MOMENTS_MIN_REQUEST_INTERVAL` | `0.0` | Seconds to leave between Immich requests, for a server you do not want to hammer |
 | `index_workers` | `IMMICH_MOMENTS_INDEX_WORKERS` | `1` | Concurrent visual indexing workers (`--workers`) |
 | `shard` | `IMMICH_MOMENTS_SHARD` | none | Deterministic asset shard `INDEX/TOTAL`, e.g. `0/4` (`--shard`) |
+| `max_failures` | `IMMICH_MOMENTS_MAX_FAILURES` | `3` | Skip failed videos after this many attempts (`0` disables; `--retry-failed` resets) |
 
 ```toml
 [immich_moments]

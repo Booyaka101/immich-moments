@@ -9,7 +9,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.concurrency import run_in_threadpool
@@ -18,11 +18,19 @@ from ..config import Config
 from ..errors import ConfigError, MomentsError
 from ..immich import ImmichClient
 from ..ml import MLClient
-from ..search import Filters, date_range, nothing_close, resolve_albums, resolve_people
+from ..search import (
+    Filters,
+    date_range,
+    nothing_close,
+    resolve_albums,
+    resolve_people,
+    validate_search_options,
+)
 from ..search import search as run_search
 from ..search import similar as run_similar
 from ..store import Store
-from .playback import play_video
+from ..subtitles import format_vtt
+from .playback import play_video, validate_asset_id
 
 log = logging.getLogger(__name__)
 
@@ -87,6 +95,24 @@ def create_app(
     async def stats(request: Request):
         return await _stats(request.app)
 
+    @app.get("/api/overview")
+    async def overview(
+        request: Request,
+        limit: int = Query(12, ge=1, le=50),
+        recent_limit: int = Query(8, ge=1, le=24),
+    ):
+        state = request.app.state
+        async with state.searching:
+            data = await run_in_threadpool(state.store.overview, limit=limit, recent_limit=recent_limit)
+        return {
+            "stats": _format_stats(state, data["counts"]),
+            "top_people": data["top_people"],
+            "top_albums": data["top_albums"],
+            "top_labels": data["top_labels"],
+            "recent_videos": data["recent_videos"],
+            "health": data["health"],
+        }
+
     @app.get("/api/people")
     async def people(request: Request):
         async with request.app.state.searching:
@@ -99,11 +125,41 @@ def create_app(
             rows = await run_in_threadpool(request.app.state.store.albums_in_index)
         return {"albums": [{"name": row["name"], "videos": row["videos"]} for row in rows]}
 
+    @app.get("/api/assets/{asset_id}")
+    async def asset_inspector(request: Request, asset_id: str):
+        validate_asset_id(asset_id)
+        state = request.app.state
+        async with state.searching:
+            detail = await run_in_threadpool(state.store.asset_detail, asset_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail="no such indexed video")
+        return detail
+
+    @app.get("/api/assets/{asset_id}/subtitles.vtt")
+    async def asset_subtitles(request: Request, asset_id: str):
+        validate_asset_id(asset_id)
+        state = request.app.state
+        async with state.searching:
+            body = await run_in_threadpool(_load_subtitles, state.store, asset_id)
+        if body is None:
+            raise HTTPException(status_code=404, detail="no such indexed video")
+        return Response(
+            content=body,
+            media_type="text/vtt; charset=utf-8",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
     @app.get("/api/search")
     async def search(
         request: Request,
         q: str = Query("", description="What you are looking for."),
         limit: int = Query(24, ge=1, le=MAX_LIMIT),
+        offset: int = Query(0, ge=0),
+        group_by: str = Query("scenes", description="scenes or video."),
+        sort: str = Query("newest", description="newest or oldest when browsing."),
         weight: float | None = Query(None, ge=0.0, le=1.0),
         asset: str | None = Query(None),
         person: list[str] = Query([], description="Only scenes this person appears in."),
@@ -115,6 +171,7 @@ def create_app(
         state = request.app.state
         try:
             first, last = date_range(since, until)
+            validate_search_options(group_by, sort, offset)
         except ConfigError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if like is not None and q.strip():
@@ -139,7 +196,13 @@ def create_app(
                 )
                 if like is not None:
                     reference, hits = await run_in_threadpool(
-                        run_similar, state.store, like, limit=limit, filters=filters
+                        run_similar,
+                        state.store,
+                        like,
+                        limit=limit,
+                        offset=offset,
+                        filters=filters,
+                        group_by=group_by,
                     )
                 else:
                     hits = await run_in_threadpool(
@@ -148,14 +211,18 @@ def create_app(
                         state.ml,
                         q,
                         limit=limit,
+                        offset=offset,
                         visual_weight=blend,
                         filters=filters,
+                        group_by=group_by,
+                        sort=sort,
                     )
                     no_answer = await run_in_threadpool(
                         nothing_close, state.store, state.ml, hits, filters, blend
                     )
             except ConfigError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+        total = getattr(hits, "total", len(hits))
         return {
             "query": q,
             "people": people,
@@ -164,6 +231,12 @@ def create_app(
             "until": last,
             "like": reference.as_dict(config.browser_url) if reference else None,
             "weight": blend,
+            "group_by": group_by,
+            "sort": sort,
+            "offset": offset,
+            "limit": limit,
+            "total": total,
+            "has_more": offset + len(hits) < total,
             "count": len(hits),
             "nothing_close": no_answer,
             "hits": [hit.as_dict(config.browser_url) for hit in hits],
@@ -181,9 +254,14 @@ def create_app(
     return app
 
 
-async def _stats(app: FastAPI) -> dict:
-    async with app.state.searching:
-        counts = await run_in_threadpool(app.state.store.counts)
+def _load_subtitles(store: Store, asset_id: str) -> str | None:
+    asset = store.asset(asset_id)
+    if asset is None or asset["status"] == "unavailable":
+        return None
+    return format_vtt(store.transcript_for(asset_id))
+
+
+def _format_stats(state, counts: dict[str, int]) -> dict:
     return {
         "assets": counts["assets"],
         "scenes": counts["scenes"],
@@ -191,9 +269,19 @@ async def _stats(app: FastAPI) -> dict:
         "people": counts["people"],
         "visual_done": counts["visual_done"],
         "audio_done": counts["audio_done"],
-        "clip_model": app.state.clip_model,
-        "visual_weight": app.state.config.visual_weight,
+        "pending_visual": counts["pending_visual"],
+        "pending_audio": counts["pending_audio"],
+        "failed": counts["failed"],
+        "unavailable": counts["unavailable"],
+        "clip_model": state.clip_model,
+        "visual_weight": state.config.visual_weight,
     }
+
+
+async def _stats(app: FastAPI) -> dict:
+    async with app.state.searching:
+        counts = await run_in_threadpool(app.state.store.counts)
+    return _format_stats(app.state, counts)
 
 
 def _version() -> str:

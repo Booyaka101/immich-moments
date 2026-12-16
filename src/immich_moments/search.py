@@ -14,7 +14,7 @@ import numpy as np
 
 from .errors import ConfigError
 from .ml import MLClient
-from .store import Store
+from .store import Store, format_timestamp, immich_asset_url, unique_names
 
 TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
 CANDIDATES = 400
@@ -167,6 +167,7 @@ class Hit:
     people: list[str] = field(default_factory=list)
     transcript: str = ""
     spoken_at_seconds: float | None = None
+    more_in_video: int = 0
 
     @property
     def moment_seconds(self) -> float:
@@ -178,7 +179,7 @@ class Hit:
         return format_timestamp(self.moment_seconds)
 
     def immich_url(self, base: str) -> str:
-        return f"{base.rstrip('/')}/photos/{self.asset_id}"
+        return immich_asset_url(base, self.asset_id)
 
     def as_dict(self, immich_url: str) -> dict:
         """One JSON shape for the web API and `search --json`, so they cannot drift apart."""
@@ -201,14 +202,49 @@ class Hit:
             "text_score": round(self.text_score, 4),
             "thumb": f"/thumbs/{self.thumb_path}" if self.thumb_path else None,
             "immich_url": self.immich_url(immich_url),
+            "more_in_video": self.more_in_video,
         }
 
 
-def format_timestamp(seconds: float) -> str:
-    total = int(max(seconds, 0.0))
-    hours, remainder = divmod(total, 3600)
-    minutes, secs = divmod(remainder, 60)
-    return f"{hours:d}:{minutes:02d}:{secs:02d}" if hours else f"{minutes:02d}:{secs:02d}"
+class SearchHits(list[Hit]):
+    """A page of hits carrying pagination metadata without breaking `list[Hit]` callers."""
+
+    def __init__(
+        self,
+        hits: Iterable[Hit] = (),
+        *,
+        total: int | None = None,
+        offset: int = 0,
+        limit: int = 20,
+        group_by: str = "scenes",
+        sort: str = "newest",
+        unpaginated_has_speech: bool | None = None,
+        unpaginated_max_visual: float | None = None,
+    ) -> None:
+        super().__init__(hits)
+        self.total = len(self) if total is None else total
+        self.offset = offset
+        self.limit = limit
+        self.group_by = group_by
+        self.sort = sort
+        self.unpaginated_has_speech = unpaginated_has_speech
+        self.unpaginated_max_visual = unpaginated_max_visual
+
+    @property
+    def has_more(self) -> bool:
+        return self.offset + len(self) < self.total
+
+
+def validate_search_options(
+    group_by: str = "scenes", sort: str = "newest", offset: int = 0
+) -> tuple[str, str, int]:
+    if group_by not in ("scenes", "video"):
+        raise ConfigError(f"group_by must be 'scenes' or 'video', not {group_by!r}")
+    if sort not in ("newest", "oldest"):
+        raise ConfigError(f"sort must be 'newest' or 'oldest', not {sort!r}")
+    if offset < 0:
+        raise ConfigError(f"offset must be >= 0, got {offset}")
+    return group_by, sort, offset
 
 
 def fts_query(text: str) -> str:
@@ -223,17 +259,23 @@ def search(
     query: str,
     *,
     limit: int = 20,
+    offset: int = 0,
     visual_weight: float = 0.65,
     filters: Filters = Filters(),
-) -> list[Hit]:
+    group_by: str = "scenes",
+    sort: str = "newest",
+) -> SearchHits:
+    validate_search_options(group_by, sort, offset)
     query = query.strip()
     if not query:
-        return browse(store, filters, limit=limit) if filters else []
+        if filters:
+            return browse(store, filters, limit=limit, offset=offset, group_by=group_by, sort=sort)
+        return SearchHits([], total=0, offset=offset, limit=limit, group_by=group_by, sort=sort)
 
     visual, library_mean = _visual_scores(store, ml, query, filters) if visual_weight > 0 else ({}, 0.0)
     textual = _text_scores(store, query, filters) if visual_weight < 1 else {}
     if not visual and not textual:
-        return []
+        return SearchHits([], total=0, offset=offset, limit=limit, group_by=group_by, sort=sort)
 
     visual_norm = _normalise_visual(visual, library_mean)
     text_norm = _normalise_text({key: match.score for key, match in textual.items()})
@@ -244,23 +286,109 @@ def search(
     }
     # Both channels saturate, so ties are normal; the stronger raw cosine breaks them rather
     # than whichever scene happens to have been indexed first.
-    ranked = sorted(blended.items(), key=lambda item: (-item[1], -visual.get(item[0], 0.0), item[0]))[:limit]
-    return _hydrate(store, ranked, visual, textual)
+    ranked = sorted(blended.items(), key=lambda item: (-item[1], -visual.get(item[0], 0.0), item[0]))
+    unpaginated_has_speech = any(sid in textual for sid, _ in ranked)
+    unpaginated_max_visual = max((visual.get(sid, 0.0) for sid, _ in ranked), default=0.0)
+
+    more_map: dict[int, int] = {}
+    if group_by == "video":
+        ranked, more_map = _collapse_by_video(store, ranked)
+    total = len(ranked)
+    page = ranked[offset : offset + limit]
+    hits = _hydrate(store, page, visual, textual, more_in_video=more_map)
+    return SearchHits(
+        hits,
+        total=total,
+        offset=offset,
+        limit=limit,
+        group_by=group_by,
+        sort=sort,
+        unpaginated_has_speech=unpaginated_has_speech,
+        unpaginated_max_visual=unpaginated_max_visual,
+    )
 
 
-def browse(store: Store, filters: Filters, *, limit: int = 20) -> list[Hit]:
-    """Every scene the filters allow, newest video first. No query, so nothing is scored."""
+def browse(
+    store: Store,
+    filters: Filters,
+    *,
+    limit: int = 20,
+    offset: int = 0,
+    group_by: str = "scenes",
+    sort: str = "newest",
+) -> SearchHits:
+    """Every scene the filters allow, newest or oldest video first. No query, so nothing is scored."""
+    validate_search_options(group_by, sort, offset)
+    order_dir = "DESC" if sort == "newest" else "ASC"
     where, params = filters.sql("s.asset_id", "s.id")
-    rows = store.db.execute(
-        f"""
-        SELECT s.id FROM scenes s JOIN assets a ON a.id = s.asset_id
-        WHERE 1=1{where}
-        ORDER BY a.file_created_at DESC, s.asset_id, s.idx
-        LIMIT ?
-        """,  # noqa: S608
-        (*params, limit),
-    ).fetchall()
-    return _hydrate(store, [(int(row["id"]), 0.0) for row in rows], {}, {})
+    if group_by == "video":
+        total = int(
+            store.db.execute(
+                f"SELECT COUNT(DISTINCT s.asset_id) FROM scenes s JOIN assets a ON a.id = s.asset_id "  # noqa: S608
+                f"WHERE 1=1{where}",
+                params,
+            ).fetchone()[0]
+        )
+        rows = store.db.execute(
+            f"""
+            SELECT s.id, COUNT(*) - 1 AS more_in_video, MIN(s.idx) AS min_idx
+            FROM scenes s JOIN assets a ON a.id = s.asset_id
+            WHERE 1=1{where}
+            GROUP BY s.asset_id
+            ORDER BY a.file_created_at {order_dir}, s.asset_id
+            LIMIT ? OFFSET ?
+            """,  # noqa: S608
+            (*params, limit, offset),
+        ).fetchall()
+    else:
+        total = int(
+            store.db.execute(
+                f"SELECT COUNT(*) FROM scenes s JOIN assets a ON a.id = s.asset_id WHERE 1=1{where}",  # noqa: S608
+                params,
+            ).fetchone()[0]
+        )
+        rows = store.db.execute(
+            f"""
+            SELECT s.id, 0 AS more_in_video
+            FROM scenes s JOIN assets a ON a.id = s.asset_id
+            WHERE 1=1{where}
+            ORDER BY a.file_created_at {order_dir}, s.asset_id, s.idx
+            LIMIT ? OFFSET ?
+            """,  # noqa: S608
+            (*params, limit, offset),
+        ).fetchall()
+    more_map = {int(row["id"]): int(row["more_in_video"]) for row in rows}
+    hits = _hydrate(store, [(int(row["id"]), 0.0) for row in rows], {}, {}, more_in_video=more_map)
+    return SearchHits(hits, total=total, offset=offset, limit=limit, group_by=group_by, sort=sort)
+
+
+def _collapse_by_video(
+    store: Store, ranked: list[tuple[int, float]]
+) -> tuple[list[tuple[int, float]], dict[int, int]]:
+    """Keep the highest-ranked scene per video and count the other matching scenes in that video."""
+    if not ranked:
+        return [], {}
+    scene_ids = [scene_id for scene_id, _ in ranked]
+    placeholders = ",".join("?" * len(scene_ids))
+    asset_for = {
+        int(row["id"]): row["asset_id"]
+        for row in store.db.execute(
+            f"SELECT id, asset_id FROM scenes WHERE id IN ({placeholders})",  # noqa: S608
+            tuple(scene_ids),
+        ).fetchall()
+    }
+    best: dict[str, tuple[int, float]] = {}
+    counts: dict[str, int] = {}
+    for scene_id, score in ranked:
+        asset_id = asset_for.get(scene_id)
+        if asset_id is None:
+            continue
+        counts[asset_id] = counts.get(asset_id, 0) + 1
+        if asset_id not in best:
+            best[asset_id] = (scene_id, score)
+    collapsed = list(best.values())
+    more_map = {scene_id: counts[asset_id] - 1 for asset_id, (scene_id, _) in best.items()}
+    return collapsed, more_map
 
 
 _NOTHING = (np.empty(0, dtype=np.int64), np.empty((0, 0), dtype=np.float32))
@@ -307,13 +435,20 @@ def _candidates(store: Store, filters: Filters) -> Iterator[tuple[np.ndarray, np
 
 
 def similar(
-    store: Store, scene_id: int, *, limit: int = 20, filters: Filters = Filters()
-) -> tuple[Hit, list[Hit]]:
+    store: Store,
+    scene_id: int,
+    *,
+    limit: int = 20,
+    offset: int = 0,
+    filters: Filters = Filters(),
+    group_by: str = "scenes",
+) -> tuple[Hit, SearchHits]:
     """The scene itself and the scenes whose CLIP vector is nearest to it.
 
     The score here is a plain cosine between two scene vectors, not the blended score a query
     produces: there is no query to calibrate it against.
     """
+    validate_search_options(group_by, "newest", offset)
     row = store.db.execute("SELECT vector_row FROM scenes WHERE id = ?", (scene_id,)).fetchone()
     if row is None or row["vector_row"] is None:
         raise ConfigError(f"scene {scene_id} is not in the index, or was indexed without a vector.")
@@ -324,15 +459,21 @@ def similar(
 
     with _candidates(store, filters) as (scene_ids, matrix):
         if scene_ids.size == 0:
-            return reference, []
+            return reference, SearchHits([], total=0, offset=offset, limit=limit, group_by=group_by)
         # Copied out of the map, because the scores are needed after the block closes.
         scores = np.asarray(matrix @ vector_file.read_one(row["vector_row"]))
     ranked = [
         (int(scene_ids[i]), float(scores[i]))
-        for i in np.argsort(-scores, kind="stable")[: limit + 1]
+        for i in np.argsort(-scores, kind="stable")
         if int(scene_ids[i]) != scene_id
-    ][:limit]
-    return reference, _hydrate(store, ranked, dict(ranked), {})
+    ]
+    more_map: dict[int, int] = {}
+    if group_by == "video":
+        ranked, more_map = _collapse_by_video(store, ranked)
+    total = len(ranked)
+    page = ranked[offset : offset + limit]
+    hits = _hydrate(store, page, dict(page), {}, more_in_video=more_map)
+    return reference, SearchHits(hits, total=total, offset=offset, limit=limit, group_by=group_by)
 
 
 def _visual_scores(
@@ -407,10 +548,16 @@ def nothing_close(
     """
     if not hits or visual_weight <= 0 or filters:
         return False
-    if any(hit.spoken_at_seconds is not None for hit in hits):
+    has_speech = getattr(hits, "unpaginated_has_speech", None)
+    if has_speech is None:
+        has_speech = any(hit.spoken_at_seconds is not None for hit in hits)
+    if has_speech:
         return False
+    best_visual = getattr(hits, "unpaginated_max_visual", None)
+    if best_visual is None:
+        best_visual = max(hit.visual_score for hit in hits)
     floor = visual_reference(store, ml)
-    return floor is not None and max(hit.visual_score for hit in hits) <= floor
+    return floor is not None and best_visual <= floor
 
 
 def _text_scores(store: Store, query: str, filters: Filters) -> dict[int, TextMatch]:
@@ -477,6 +624,8 @@ def _hydrate(
     ranked: list[tuple[int, float]],
     visual: dict[int, float],
     textual: dict[int, TextMatch],
+    *,
+    more_in_video: dict[int, int] | None = None,
 ) -> list[Hit]:
     if not ranked:
         return []
@@ -495,6 +644,7 @@ def _hydrate(
     }
     faces = store.faces_for_scenes(scene_ids)
     snippets = _snippets(store, scene_ids, textual)
+    extras = more_in_video or {}
 
     hits: list[Hit] = []
     for scene_id, score in ranked:
@@ -519,6 +669,7 @@ def _hydrate(
                 people=unique_names([face["person_name"] for face in faces.get(scene_id, [])]),
                 transcript=snippets.get(scene_id, ""),
                 spoken_at_seconds=textual[scene_id].start_seconds if scene_id in textual else None,
+                more_in_video=extras.get(scene_id, 0),
             )
         )
     return hits
@@ -539,12 +690,3 @@ def _snippets(store: Store, scene_ids: list[int], textual: dict[int, TextMatch])
             continue
         joined.setdefault(row["scene_id"], []).append(row["text"])
     return {scene_id: " ".join(parts).strip() for scene_id, parts in joined.items()}
-
-
-def unique_names(names: Iterable[str | None]) -> list[str]:
-    """Names in the order they were detected, once each, with the unnamed faces dropped."""
-    seen: list[str] = []
-    for name in names:
-        if name and name not in seen:
-            seen.append(name)
-    return seen

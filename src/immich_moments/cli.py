@@ -34,10 +34,19 @@ from .indexer import Indexer, run_index
 from .labels import build_label_index
 from .media import ffmpeg_path, ffprobe_path, has_vaapi, has_zscale
 from .ml import MLClient
-from .search import Filters, Hit, date_range, nothing_close, resolve_albums, resolve_people
+from .search import (
+    Filters,
+    Hit,
+    date_range,
+    nothing_close,
+    resolve_albums,
+    resolve_people,
+    validate_search_options,
+)
 from .search import search as run_search
 from .search import similar as run_similar
 from .store import Store
+from .subtitles import format_subtitles
 from .writeback import write_back as apply_write_back
 
 app = typer.Typer(
@@ -280,6 +289,10 @@ def index(
         bool,
         typer.Option("--skip-discover", help="Skip library discovery and album refresh."),
     ] = False,
+    retry_failed: Annotated[
+        bool,
+        typer.Option("--retry-failed", help="Reset retry counters on failed videos so they are tried again."),
+    ] = False,
     config_path: ConfigOption = None,
     verbose: VerboseOption = False,
 ) -> None:
@@ -295,8 +308,10 @@ def index(
         raise ConfigError("--shard cannot be combined with --prune or --reindex.")
 
     preview = prune and dry_run
-    if preview and (reindex or write_back):
-        raise ConfigError("A prune preview cannot be combined with --reindex or --write-back.")
+    if preview and (reindex or write_back or retry_failed):
+        raise ConfigError(
+            "A prune preview cannot be combined with --reindex, --write-back or --retry-failed."
+        )
     config = _setup(config_path, verbose, ensure_dirs=not preview, index_workers=workers, shard=shard)
     parsed_shard = parse_shard(config.shard)
     if parsed_shard is not None and (prune or reindex):
@@ -328,6 +343,7 @@ def index(
                 workers=config.index_workers,
                 shard=parsed_shard,
                 skip_discover=skip_discover,
+                retry_failed=retry_failed,
                 progress=report_progress,
             )
         _print_report(report)
@@ -468,6 +484,13 @@ def search(
         str | None,
         typer.Option("--until", help="Only videos taken on or before this day, as YYYY-MM-DD."),
     ] = None,
+    offset: Annotated[int, typer.Option("--offset", min=0, help="Skip this many matching results.")] = 0,
+    per_video: Annotated[
+        bool, typer.Option("--per-video", help="Keep only the best matching scene per video.")
+    ] = False,
+    sort: Annotated[
+        str, typer.Option("--sort", help="Browse order when no query or --like is given: newest or oldest.")
+    ] = "newest",
     as_json: Annotated[bool, typer.Option("--json", help="Print the hits as JSON.")] = False,
     config_path: ConfigOption = None,
     verbose: VerboseOption = False,
@@ -475,8 +498,10 @@ def search(
     """Search the index and print the matching scenes with timestamps.
 
     With --person, --album, --asset or a date range and no query, it lists those scenes
-    newest video first. With --like it ranks by picture alone against the scene you name.
+    newest (or oldest) video first. With --like it ranks by picture alone against the scene you name.
     """
+    group_by = "video" if per_video else "scenes"
+    validate_search_options(group_by, sort, offset)
     config = _setup(config_path, verbose, visual_weight=weight)
     wanted = [name.strip() for name in (person or []) if name.strip()]
     in_albums = [name.strip() for name in (album or []) if name.strip()]
@@ -503,9 +528,21 @@ def search(
         )
         blend = config.visual_weight
         if like is not None:
-            reference, hits = run_similar(store, like, limit=limit, filters=filters)
+            reference, hits = run_similar(
+                store, like, limit=limit, offset=offset, filters=filters, group_by=group_by
+            )
         else:
-            hits = run_search(store, ml, query, limit=limit, visual_weight=blend, filters=filters)
+            hits = run_search(
+                store,
+                ml,
+                query,
+                limit=limit,
+                offset=offset,
+                visual_weight=blend,
+                filters=filters,
+                group_by=group_by,
+                sort=sort,
+            )
             no_answer = nothing_close(store, ml, hits, filters, blend)
     if as_json:
         console.print_json(json.dumps([hit.as_dict(config.browser_url) for hit in hits]))
@@ -518,7 +555,12 @@ def search(
         )
         raise typer.Exit(1)
 
-    table = Table(title=f"{len(hits)} scene(s) {_describe(query, filters, reference)}", header_style="bold")
+    total = getattr(hits, "total", len(hits))
+    count_label = f"{len(hits)} of {total}" if (offset > 0 or total > len(hits)) else str(len(hits))
+    table = Table(
+        title=f"{count_label} scene(s) {_describe(query, filters, reference)}",
+        header_style="bold",
+    )
     # Nothing is scored when there is no query, so the column shows the date that ordered them.
     table.add_column(_score_column(query, reference), justify="right")
     table.add_column("at", justify="right")
@@ -528,9 +570,10 @@ def search(
     table.add_column("people")
     table.add_column("said", max_width=30)
     for hit in hits:
+        at = f"{hit.timestamp} (+{hit.more_in_video})" if hit.more_in_video > 0 else hit.timestamp
         table.add_row(
             (hit.file_created_at or "")[:10] if not query.strip() and not reference else f"{hit.score:.3f}",
-            hit.timestamp,
+            at,
             escape(hit.original_file_name),
             escape(hit.label or "-"),
             escape(", ".join(hit.people) or "-"),
@@ -602,6 +645,67 @@ def serve(
     uvicorn.run(create_app(config), host=config.host, port=config.port, log_level="info")
 
 
+@app.command()
+def compact(
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Report dead rows without rewriting the vector file.")
+    ] = False,
+    config_path: ConfigOption = None,
+    verbose: VerboseOption = False,
+) -> None:
+    """Reclaim dead rows left in `vectors.f32` after pruning or re-indexing."""
+    config = _setup(config_path, verbose, ensure_dirs=False)
+    if not config.db_path.is_file():
+        console.print("No local index to compact.")
+        return
+    with Store(config) as store:
+        result = store.compact_vectors(dry_run=dry_run)
+    if result.reclaimed_rows == 0:
+        console.print(f"Vector file is already compact ({result.live_rows} live row(s)).")
+        return
+    size_label = _format_bytes(result.bytes_saved)
+    if dry_run:
+        console.print(
+            f"Compact preview: {result.reclaimed_rows} dead row(s) ({size_label}) would be reclaimed "
+            f"from {result.file_rows} total row(s)."
+        )
+        console.print("No changes made.")
+        return
+    console.print(
+        f"Compacted vector file: reclaimed {result.reclaimed_rows} dead row(s) ({size_label}), "
+        f"{result.live_rows} live row(s) remaining."
+    )
+
+
+@app.command()
+def export(
+    asset_id: Annotated[str, typer.Argument(help="Asset ID of an indexed video.")],
+    fmt: Annotated[str, typer.Option("--format", "-f", help="Subtitle format: vtt or srt.")] = "vtt",
+    output: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Write subtitles to this file instead of stdout.")
+    ] = None,
+    config_path: ConfigOption = None,
+    verbose: VerboseOption = False,
+) -> None:
+    """Export an indexed video's transcript as WebVTT (.vtt) or SubRip (.srt)."""
+    format_subtitles([], fmt)
+    config = _setup(config_path, verbose, ensure_dirs=False)
+    if not config.db_path.is_file():
+        raise MomentsError(f"no local index at {config.db_path}; run `immich-moments index` first")
+    with Store(config, read_only=True) as store:
+        if store.asset(asset_id) is None:
+            raise ConfigError(f"asset {asset_id!r} is not in the index.")
+        segments = store.transcript_for(asset_id)
+    body = format_subtitles(segments, fmt)
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(body, encoding="utf-8")
+        console.print(f"Wrote {len(segments)} segment(s) as {fmt.strip().lower()} to {output}")
+        return
+    sys.stdout.write(body)
+    sys.stdout.flush()
+
+
 # ---- helpers -------------------------------------------------------------
 
 
@@ -645,6 +749,15 @@ def _since(store: Store, value: str) -> str | None:
 def _shorten(text: str, width: int) -> str:
     collapsed = " ".join(text.split())
     return collapsed if len(collapsed) <= width else collapsed[: width - 1] + "…"
+
+
+def _format_bytes(num_bytes: int) -> str:
+    value = float(num_bytes)
+    for unit_name in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit_name == "GB":
+            return f"{int(value)} B" if unit_name == "B" else f"{value:.1f} {unit_name}"
+        value /= 1024
+    return f"{num_bytes} B"
 
 
 def _print_report(report) -> None:

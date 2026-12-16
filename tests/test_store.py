@@ -8,8 +8,8 @@ import numpy as np
 import pytest
 
 from immich_moments.config import Config
-from immich_moments.errors import DimensionMismatch, MomentsError
-from immich_moments.store import FaceRecord, SceneRecord, Store, TranscriptRecord, VectorFile
+from immich_moments.errors import DimensionMismatch, MomentsError, StorageError
+from immich_moments.store import CompactResult, FaceRecord, SceneRecord, Store, TranscriptRecord, VectorFile
 
 from conftest import unit
 
@@ -418,7 +418,9 @@ def test_an_index_from_schema_one_gains_the_embedding_column(config: Config) -> 
     with Store(config) as store:
         columns = {row["name"] for row in store.db.execute("PRAGMA table_info(scene_faces)")}
         assert "embedding" in columns
-        assert store.get_state("schema_version") == "3"
+        asset_columns = {row["name"] for row in store.db.execute("PRAGMA table_info(assets)")}
+        assert "failure_count" in asset_columns
+        assert store.get_state("schema_version") == "4"
 
 
 def test_pruning_drops_the_asset_with_everything_hanging_off_it(store: Store, config: Config) -> None:
@@ -537,3 +539,235 @@ def test_store_sets_thirty_second_busy_timeout_on_write_and_read_only(store: Sto
     assert store.db.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
     with Store(config, read_only=True) as reader:
         assert reader.db.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+
+
+def test_schema_three_index_migrates_failure_count_to_schema_four(config: Config) -> None:
+    from immich_moments.store import SCHEMA
+
+    without = SCHEMA.replace(",\n    failure_count      INTEGER NOT NULL DEFAULT 0", "")
+    assert without != SCHEMA
+    config.db_path.parent.mkdir(parents=True, exist_ok=True)
+    old = sqlite3.connect(config.db_path)
+    old.executescript(without)
+    old.close()
+
+    with Store(config) as store:
+        cols = {row["name"] for row in store.db.execute("PRAGMA table_info(assets)")}
+        assert "failure_count" in cols
+        assert store.get_state("schema_version") == "4"
+
+
+def test_failure_retry_cap_skips_exhausted_assets_until_updated_or_reset(
+    store: Store, config: Config
+) -> None:
+    config.max_failures = 3
+    seed_asset(store, "broken")
+    seed_asset(store, "ok")
+
+    for attempt in range(3):
+        assert [row["id"] for row in store.assets_needing("visual")] == ["broken", "ok"]
+        store.set_asset_status("broken", "failed", f"error {attempt + 1}")
+        assert store.asset("broken")["failure_count"] == attempt + 1
+
+    # Cap reached: skipped by default, still visible when cap disabled.
+    assert [row["id"] for row in store.assets_needing("visual")] == ["ok"]
+    assert [row["id"] for row in store.assets_needing("visual", max_failures=0)] == ["broken", "ok"]
+
+    # Unchanged updated_at preserves failure_count; changed updated_at resets it.
+    seed_asset(store, "broken")
+    assert store.asset("broken")["failure_count"] == 3
+    store.upsert_asset(
+        "broken",
+        original_file_name="broken.mp4",
+        file_created_at="2026-06-01T00:00:00Z",
+        updated_at="2026-06-02T00:00:00Z",
+        duration_seconds=30.0,
+    )
+    assert store.asset("broken")["failure_count"] == 0
+    assert store.asset("broken")["status"] == "pending"
+    assert store.asset("broken")["error"] is None
+
+    # Exhaust again, then reset_failed restores eligibility.
+    for _ in range(3):
+        store.set_asset_status("broken", "failed", "still broken")
+    assert [row["id"] for row in store.assets_needing("visual")] == ["ok"]
+    assert store.reset_failed() == 1
+    assert store.asset("broken")["failure_count"] == 0
+    assert [row["id"] for row in store.assets_needing("visual")] == ["broken", "ok"]
+
+    # Successful visual or audio indexing resets failure_count.
+    store.set_asset_status("broken", "failed", "transient")
+    store.check_model("m", 8, reindex=False)
+    store.replace_scenes(
+        "broken", [SceneRecord(0, 0.0, 5.0, vector=unit(1))], store.vectors(), indexed_at=NOW
+    )
+    assert store.asset("broken")["failure_count"] == 0
+    store.set_asset_status("broken", "failed", "audio error")
+    assert store.asset("broken")["failure_count"] == 1
+    store.replace_transcript("broken", [], indexed_at=NOW, has_audio=False)
+    assert store.asset("broken")["failure_count"] == 0
+
+
+def test_compact_vectors_reclaims_pruned_rows_without_memmap_and_keeps_live_data(
+    store: Store, config: Config
+) -> None:
+    assert store.compact_vectors() == CompactResult(0, 0, 0, 0)
+    store.check_model("clip", 8, reindex=False)
+    vectors = store.vectors()
+    for asset_id, seed_base in (("a1", 10), ("gone", 20), ("a2", 30)):
+        seed_asset(store, asset_id)
+        store.replace_scenes(
+            asset_id,
+            [
+                SceneRecord(0, 0.0, 5.0, vector=unit(seed_base)),
+                SceneRecord(1, 5.0, 10.0, vector=unit(seed_base + 1)),
+            ],
+            vectors,
+            indexed_at=NOW,
+        )
+
+    assert store.compact_vectors() == CompactResult(6, 6, 0, 0)
+    store.prune_assets(["a1", "a2"])
+    assert vectors.rows == 6
+
+    preview = store.compact_vectors(dry_run=True)
+    assert preview == CompactResult(live_rows=4, file_rows=6, reclaimed_rows=2, bytes_saved=2 * 8 * 4)
+    assert vectors.rows == 6
+
+    result = store.compact_vectors()
+    assert result == CompactResult(live_rows=4, file_rows=6, reclaimed_rows=2, bytes_saved=2 * 8 * 4)
+    assert vectors.rows == 4
+    assert not config.vectors_path.with_name("vectors.f32.compact.tmp").exists()
+
+    live_a1 = store.scenes_for("a1")
+    live_a2 = store.scenes_for("a2")
+    assert [row["vector_row"] for row in (*live_a1, *live_a2)] == [0, 1, 2, 3]
+    matrix = vectors.read_all()
+    np.testing.assert_allclose(matrix[0], unit(10), rtol=1e-6)
+    np.testing.assert_allclose(matrix[1], unit(11), rtol=1e-6)
+    np.testing.assert_allclose(matrix[2], unit(30), rtol=1e-6)
+    np.testing.assert_allclose(matrix[3], unit(31), rtol=1e-6)
+    assert store.compact_vectors() == CompactResult(4, 4, 0, 0)
+
+
+def test_compact_vectors_cleans_up_tmp_and_rolls_back_on_error(
+    store: Store, config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.check_model("clip", 8, reindex=False)
+    vectors = store.vectors()
+    for asset_id, seed_base in (("gone", 10), ("keep", 20)):
+        seed_asset(store, asset_id)
+        store.replace_scenes(
+            asset_id, [SceneRecord(0, 0.0, 5.0, vector=unit(seed_base))], vectors, indexed_at=NOW
+        )
+    store.prune_assets(["keep"])
+
+    def fail_replace(_src, _dst):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr("immich_moments.store.os.replace", fail_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        store.compact_vectors()
+
+    assert not config.vectors_path.with_name("vectors.f32.compact.tmp").exists()
+    assert store.scenes_for("keep")[0]["vector_row"] == 1
+    assert vectors.rows == 2
+
+
+def test_compact_vectors_rejects_out_of_range_vector_row(store: Store, config: Config) -> None:
+    store.check_model("clip", 8, reindex=False)
+    seed_asset(store, "a1")
+    store.replace_scenes("a1", [SceneRecord(0, 0.0, 5.0, vector=unit(1))], store.vectors(), indexed_at=NOW)
+    store.db.execute("UPDATE scenes SET vector_row = 9 WHERE asset_id = 'a1'")
+    with pytest.raises(StorageError, match="outside"):
+        store.compact_vectors()
+
+
+def test_counts_overview_and_asset_detail_capture_library_and_health(store: Store, config: Config) -> None:
+    store.check_model("clip", 8, reindex=False)
+    vectors = store.vectors()
+    store.upsert_asset(
+        "v1",
+        original_file_name="v1.mp4",
+        file_created_at="2026-06-01T00:00:00Z",
+        updated_at="2026-06-01T00:00:00Z",
+        duration_seconds=120.0,
+    )
+    store.replace_scenes(
+        "v1",
+        [
+            SceneRecord(
+                0,
+                0.0,
+                60.0,
+                vector=unit(1),
+                label="a birthday cake",
+                label_score=3.2,
+                thumb_path="v1-0.jpg",
+                faces=[FaceRecord("p1", "Anna", 0.2, 0.99, (1, 2, 3, 4))],
+            ),
+            SceneRecord(1, 60.0, 120.0, vector=unit(2), label="blowing out candles", thumb_path="v1-1.jpg"),
+        ],
+        vectors,
+        indexed_at=NOW,
+    )
+    store.replace_transcript(
+        "v1",
+        [TranscriptRecord(10.0, 12.0, "make a wish"), TranscriptRecord(2.0, 4.0, "look here")],
+        indexed_at=NOW,
+        has_audio=True,
+    )
+    store.replace_albums([("v1", "al2", "Summer"), ("v1", "al1", "Birthdays")])
+    store.upsert_asset(
+        "pending_v",
+        original_file_name="pending.mp4",
+        file_created_at="2026-06-02T00:00:00Z",
+        updated_at="2026-06-02T00:00:00Z",
+    )
+    for idx in range(25):
+        aid = f"fail_{idx:02d}"
+        store.upsert_asset(
+            aid,
+            original_file_name=f"{aid}.mp4",
+            file_created_at=f"2026-05-{(idx % 28) + 1:02d}T00:00:00Z",
+            updated_at="2026-06-01T00:00:00Z",
+        )
+        store.set_asset_status(aid, "failed", f"err {idx}")
+    store.upsert_asset(
+        "gone",
+        original_file_name="gone.mp4",
+        file_created_at="2026-05-29T00:00:00Z",
+        updated_at="2026-06-01T00:00:00Z",
+    )
+    store.set_asset_status("gone", "unavailable", "404")
+
+    counts = store.counts()
+    assert counts["pending_visual"] == 1
+    assert counts["pending_audio"] == 1
+    assert counts["failed"] == 25
+    assert counts["unavailable"] == 1
+
+    overview = store.overview(limit=5, recent_limit=4)
+    assert overview["top_people"] == [{"name": "Anna", "scenes": 1}]
+    assert overview["top_albums"] == [{"name": "Birthdays", "videos": 1}, {"name": "Summer", "videos": 1}]
+    assert [row["label"] for row in overview["top_labels"]] == ["a birthday cake", "blowing out candles"]
+    assert len(overview["recent_videos"]) == 1
+    recent = overview["recent_videos"][0]
+    assert recent["asset_id"] == "v1"
+    assert recent["label"] == "a birthday cake"
+    assert recent["scenes"] == 2
+    assert recent["segments"] == 2
+    assert recent["thumb"] == "/thumbs/v1-0.jpg"
+    assert recent["duration"] == "02:00"
+    assert recent["first_scene_id"] == store.scenes_for("v1")[0]["id"]
+    assert len(overview["health"]["problems"]) == 20
+    assert overview["health"]["failed"] == 25
+
+    assert store.asset_detail("missing") is None
+    assert store.asset_detail("gone") is None
+    detail = store.asset_detail("v1")
+    assert detail is not None
+    assert detail["albums"] == ["Birthdays", "Summer"]
+    assert [s["scene_index"] for s in detail["scenes"]] == [0, 1]
+    assert detail["scenes"][0]["people"] == ["Anna"]
+    assert [seg["text"] for seg in detail["transcript_segments"]] == ["look here", "make a wish"]

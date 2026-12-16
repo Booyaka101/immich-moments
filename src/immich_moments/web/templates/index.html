@@ -3,28 +3,37 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <meta name="description" content="Scene, face and speech search for the videos in your Immich library.">
 <title>immich-moments</title>
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/static/app.css">
 <script>
   // Before first paint, so a reload does not flash the other theme.
-  const saved = localStorage.getItem("moments-theme");
-  if (saved) document.documentElement.dataset.theme = saved;
+  try {
+    const s = localStorage.getItem("moments-theme");
+    if (s === "light" || s === "dark") {
+      document.querySelector('meta[name="color-scheme"]').content = s;
+      document.documentElement.dataset.theme = s;
+    }
+  } catch {}
 </script>
+<link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
 <a class="skip" href="#results">Skip to results</a>
 
 <header>
   <div class="masthead">
-    <h1><img src="/static/icon.svg" alt="" width="26" height="26">immich&#8209;moments</h1>
+    <h1><img src="/static/icon.svg" alt="" width="22" height="22">immich&#8209;moments</h1>
     <p class="stats">
       <span><b>{{ stats.scenes }}</b> scenes</span>
       <span><b>{{ stats.assets }}</b> videos</span>
-      <span><b>{{ stats.segments }}</b> transcript segments</span>
-      <span><b>{{ stats.people }}</b> known faces</span>
+      <span title="Transcript segments"><b>{{ stats.segments }}</b> lines</span>
+      <span><b>{{ stats.people }}</b> faces</span>
       <span class="model" title="The CLIP model these vectors were made with">{{ stats.clip_model }}</span>
+      <span id="index-health" hidden>
+        <button type="button" id="health-pill" class="health-btn" popovertarget="health-popover"></button>
+      </span>
     </p>
     <div class="tools">
       <button id="theme" class="icon-button" type="button" title="Switch between light and dark">
@@ -36,41 +45,90 @@
     </div>
   </div>
 
-  <form id="search" role="search" autocomplete="off">
-    <div class="field">
-      <svg class="field-icon" viewBox="0 0 24 24" aria-hidden="true">
-        <circle cx="11" cy="11" r="7"/><path d="M16.5 16.5 21 21"/>
-      </svg>
-      <label class="sr-only" for="q">What are you looking for</label>
-      <input id="q" name="q" type="search" enterkeyhint="search" autofocus
-             placeholder="blowing out candles" aria-describedby="hint">
-    </div>
-    <button class="primary" type="submit">Search</button>
-  </form>
+  <search aria-label="Search footage">
+    <div class="command-bar">
+      <form id="search" autocomplete="off">
+        <div class="field">
+          <svg class="field-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="11" cy="11" r="7"/><path d="M16.5 16.5 21 21"/>
+          </svg>
+          <label class="sr-only" for="q">What are you looking for</label>
+          <input id="q" name="q" type="search" enterkeyhint="search" autofocus
+                 placeholder="blowing out candles" aria-describedby="hint">
+          <kbd class="field-kbd" aria-hidden="true">/</kbd>
+        </div>
+        <button class="primary" type="submit">Search</button>
+      </form>
 
-  <div class="controls">
-    <span class="control">
-      <label for="people">who</label>
-      <select id="people"><option value="">anyone</option></select>
-    </span>
-    <span class="control">
-      <label for="albums">album</label>
-      <select id="albums"><option value="">any album</option></select>
-    </span>
-    <span class="control">
-      <label for="since">taken</label>
-      <input id="since" type="date" title="Only videos taken on or after this day">
-      <label for="until">to</label>
-      <input id="until" type="date" title="Only videos taken on or before this day">
-    </span>
-    <span class="control blend">
-      <label for="weight">speech</label>
-      <input id="weight" type="range" min="0" max="1" step="0.05" value="{{ stats.visual_weight }}"
-             title="How much of the score comes from the picture rather than the transcript">
-      <label for="weight">vision</label>
-      <output id="weight-value" for="weight">{{ stats.visual_weight }}</output>
-    </span>
-  </div>
+      <div class="command-switches">
+        <span id="blend-presets" class="segmented" role="group" aria-label="Blend presets">
+          <button type="button" data-weight="0.00" aria-pressed="false">Speech</button>
+          <button type="button" data-weight="{{ stats.visual_weight }}" aria-pressed="true">Balanced</button>
+          <button type="button" data-weight="1.00" aria-pressed="false">Vision</button>
+        </span>
+
+        <span id="group-toggle" class="segmented" role="group" aria-label="Result grouping">
+          <button type="button" data-group="scenes" aria-pressed="true">All scenes</button>
+          <button type="button" data-group="video" aria-pressed="false">One per video</button>
+        </span>
+
+        <button type="button" id="filters-toggle" class="filters-toggle" popovertarget="filter-tray">
+          <span>Filters</span>
+          <span id="filters-badge" class="filters-badge" hidden>0</span>
+        </button>
+      </div>
+    </div>
+
+    <div id="filter-tray" class="filter-tray" popover="auto">
+      <div class="tray-head">
+        <h2>Filters</h2>
+        <button class="icon-button" type="button" popovertarget="filter-tray" popovertargetaction="hide" aria-label="Close filters">
+          <span aria-hidden="true">×</span>
+        </button>
+      </div>
+      <div class="tray-grid">
+        <div class="tray-row">
+          <label for="people">Person</label>
+          <select id="people"><option value="">anyone</option></select>
+        </div>
+        <div class="tray-row">
+          <label for="albums">Album</label>
+          <select id="albums"><option value="">any album</option></select>
+        </div>
+        <div class="tray-row">
+          <label for="since">Date range</label>
+          <div class="tray-dates">
+            <input id="since" type="date" title="Only videos taken on or after this day">
+            <label class="sr-only" for="until">to</label>
+            <span class="tray-sep" aria-hidden="true">to</span>
+            <input id="until" type="date" title="Only videos taken on or before this day">
+          </div>
+          <span id="date-presets" class="segmented" role="group" aria-label="Quick date range">
+            <button type="button" data-range="30d" aria-pressed="false">30d</button>
+            <button type="button" data-range="1y" aria-pressed="false">1y</button>
+            <button type="button" data-range="all" aria-pressed="true">All</button>
+          </span>
+        </div>
+        <div class="tray-row">
+          <label for="weight">Blend</label>
+          <div class="tray-blend">
+            <span class="blend-tag" aria-hidden="true">speech</span>
+            <input id="weight" type="range" min="0" max="1" step="0.05" value="{{ stats.visual_weight }}"
+                   title="How much of the score comes from the picture rather than the transcript">
+            <span class="blend-tag" aria-hidden="true">vision</span>
+            <output id="weight-value" for="weight">{{ stats.visual_weight }}</output>
+          </div>
+        </div>
+        <div class="tray-row" id="sort-row">
+          <span class="tray-label">Browse order</span>
+          <span id="sort-control" class="segmented" role="group" aria-label="Browse sort order" hidden>
+            <button type="button" data-sort="newest" aria-pressed="true">Newest</button>
+            <button type="button" data-sort="oldest" aria-pressed="false">Oldest</button>
+          </span>
+        </div>
+      </div>
+    </div>
+  </search>
 
   <div id="filters" class="chips" aria-label="Active filters"></div>
 </header>
@@ -78,19 +136,88 @@
 <main>
   <p id="hint" class="note" role="status" aria-live="polite">Type what you remember, or pick who is in it. Scene vectors and the transcript are searched together.</p>
   <div id="results" tabindex="-1"></div>
+  <div id="pager" class="pager" hidden>
+    <span id="pager-summary" class="pager-summary"></span>
+    <button type="button" id="load-more" class="action-btn">Load more</button>
+  </div>
 </main>
 
-<div id="shortcuts" popover>
+<div id="health-popover" popover="auto">
+  <h2>Index health</h2>
+  <p id="health-summary" class="note"></p>
+  <ul id="health-problems" class="health-list"></ul>
+  <p class="note">Run <code>immich-moments status</code> or <code>immich-moments index --retry-failed</code> to inspect or retry.</p>
+  <button class="primary" type="button" popovertarget="health-popover" popovertargetaction="hide">Close</button>
+</div>
+
+<div id="shortcuts" popover="auto">
   <h2>Keyboard</h2>
   <dl>
     <dt><kbd>/</kbd></dt><dd>jump to the search box</dd>
-    <dt><kbd>Esc</kbd></dt><dd>clear the box, then the filters</dd>
-    <dt><kbd>Enter</kbd></dt><dd>search</dd>
+    <dt><kbd>Esc</kbd></dt><dd>close panel, clear box, or clear filters</dd>
+    <dt><kbd>J</kbd> / <kbd>K</kbd></dt><dd>move between result cards</dd>
+    <dt><kbd>Enter</kbd></dt><dd>search, or open focused moment</dd>
+    <dt><kbd>Space</kbd></dt><dd>play or pause inside theater</dd>
+    <dt><kbd>←</kbd> / <kbd>→</kbd></dt><dd>seek -5s or +5s in theater</dd>
+    <dt><kbd>[</kbd> / <kbd>]</kbd></dt><dd>previous or next scene in theater</dd>
     <dt><kbd>?</kbd></dt><dd>this panel</dd>
   </dl>
   <p class="note">Everything you pick lives in the URL, so a search is a link you can keep.</p>
   <button class="primary" type="button" popovertarget="shortcuts" popovertargetaction="hide">Close</button>
 </div>
+
+<dialog id="theater" closedby="any" aria-labelledby="theater-title">
+  <div class="theater-shell">
+    <div class="theater-header">
+      <div class="theater-heading">
+        <h2 id="theater-title">Video moment</h2>
+        <p id="theater-meta" class="theater-meta"></p>
+      </div>
+      <button id="theater-close" class="icon-button" type="button" autofocus aria-label="Close video theater">
+        <span aria-hidden="true">×</span>
+      </button>
+    </div>
+
+    <div class="theater-body">
+      <div class="theater-main">
+        <div class="theater-stage">
+          <video id="theater-video" controls playsinline preload="metadata" width="1280" height="720">
+            <track id="theater-track" kind="subtitles" srclang="en" label="Transcript" default>
+          </video>
+          <p id="theater-video-error" class="playback-error" role="status" hidden></p>
+        </div>
+
+        <div class="theater-toolbar" role="toolbar" aria-label="Playback actions">
+          <div class="transport-group">
+            <button type="button" id="theater-back5" class="transport-btn">-5s</button>
+            <button type="button" id="theater-restart" class="transport-btn">↻ Moment</button>
+            <button type="button" id="theater-fwd5" class="transport-btn">+5s</button>
+          </div>
+          <div class="theater-actions">
+            <button type="button" id="theater-copy-link" class="text-action">Copy link</button>
+            <a id="theater-vtt" class="text-action" download>.vtt</a>
+            <a id="theater-immich" class="text-action" target="_blank" rel="noopener">Immich ↗</a>
+          </div>
+        </div>
+
+        <section class="theater-scenes-section" aria-labelledby="theater-scenes-heading">
+          <h3 id="theater-scenes-heading">Filmstrip</h3>
+          <ol id="theater-scenes" class="theater-scenes" tabindex="0" role="region" aria-label="Scene timeline"></ol>
+        </section>
+      </div>
+
+      <section id="theater-transcript" class="theater-transcript" aria-labelledby="theater-transcript-heading">
+        <div class="theater-transcript-head">
+          <h3 id="theater-transcript-heading">Transcript</h3>
+          <button type="button" id="theater-copy-transcript" class="text-action">Copy</button>
+        </div>
+        <ol id="theater-lines" class="theater-lines"></ol>
+        <p id="theater-transcript-empty" class="note" hidden>No transcript indexed for this video.</p>
+      </section>
+    </div>
+    <p id="theater-status" class="sr-only" role="status" aria-live="polite"></p>
+  </div>
+</dialog>
 
 <script src="/static/app.js"></script>
 </body>

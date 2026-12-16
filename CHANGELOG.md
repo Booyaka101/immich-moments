@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.5.0 - 2026-12-16
+
+### Added
+
+- Video Theater and Moment Inspector modal (`<dialog id="theater">`) with native WebVTT
+  `<track>` subtitles, `-5s` / `+5s` / `Restart moment` / `Copy timestamp link` / `Download .vtt` /
+  `Open in Immich` actions, interactive scene timeline strip, and synced clickable transcript
+  panel with safe `<mark>` highlighting and `Copy transcript`.
+- Library-aware discovery landing (`GET /api/overview`) showing top labels, people, albums,
+  recent videos, and an index health popover (`pending_visual`, `pending_audio`, `failed`,
+  `unavailable`).
+- Shared WebVTT/SRT subtitle formatter (`subtitles.py`), `GET /api/assets/{asset_id}`,
+  `GET /api/assets/{asset_id}/subtitles.vtt`, and `immich-moments export <asset_id> [--format vtt|srt] [--output PATH]`.
+- Grouped and paginated search/browse (`group_by=scenes|video`, `offset`, `sort=newest|oldest`,
+  `total`, `has_more`, `more_in_video`), UI blend/date presets (`Speech`/`Balanced`/`Vision`,
+  `30d`/`1y`/`All`), `One per video` toggle, `Load more`, keyboard shortcuts (`/`/`Esc`/`J`/`K`/`Enter`/`?`),
+  and CLI `--per-video`, `--offset`, and `--sort` flags.
+- Atomic vector file compaction (`Store.compact_vectors()` and `immich-moments compact [--dry-run]`)
+  using chunked binary copies (`os.fsync` + `os.replace`) without `np.memmap`.
+- Failed-asset retry cap (`Config.max_failures`, default `3`; `SCHEMA_VERSION = 4` adding
+  `failure_count` to `assets`), reset on index success or changed `updated_at`, plus
+  `immich-moments index --retry-failed`.
+
 ## 1.4.0 - 2026-12-13
 
 ### Added

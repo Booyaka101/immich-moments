@@ -377,3 +377,116 @@ def test_a_query_it_does_answer_does_not(seeded: Config) -> None:
         body = client.get("/api/search", params={"q": "blowing out candles"}).json()
 
     assert body["nothing_close"] is False
+
+
+def test_overview_returns_stats_facets_recent_videos_and_health(seeded: Config) -> None:
+    with Store(seeded) as store:
+        store.upsert_asset(
+            "broken",
+            original_file_name="broken.mp4",
+            file_created_at="2026-06-02T00:00:00Z",
+            updated_at="2026-06-02T00:00:00Z",
+        )
+        store.set_asset_status("broken", "failed", "moov atom not found")
+
+    app = create_app(seeded, immich_transport=immich_transport(), ml_transport=ml_transport(CANDLES))
+    with TestClient(app) as client:
+        body = client.get("/api/overview").json()
+
+    assert body["stats"]["assets"] == 2
+    assert body["stats"]["failed"] == 1
+    assert body["top_people"] == [{"name": "Anna", "scenes": 1}, {"name": "Tom", "scenes": 1}]
+    assert body["top_albums"] == [{"name": "Family 2026", "videos": 1}]
+    assert [row["label"] for row in body["top_labels"]] == ["a living room", "blowing out candles"]
+    assert len(body["recent_videos"]) == 1
+    recent = body["recent_videos"][0]
+    assert recent["asset_id"] == "birthday"
+    assert recent["label"] == "a living room"
+    assert recent["scenes"] == 2
+    assert recent["segments"] == 3
+    assert recent["immich_url"] == "http://immich.test/photos/birthday"
+    assert body["health"]["failed"] == 1
+    assert body["health"]["problems"] == [
+        {
+            "asset_id": "broken",
+            "file_name": "broken.mp4",
+            "status": "failed",
+            "error": "moov atom not found",
+        }
+    ]
+
+
+def test_asset_inspector_and_subtitles_vtt_endpoints(seeded: Config) -> None:
+    with Store(seeded) as store:
+        store.upsert_asset(
+            "silent",
+            original_file_name="silent.mp4",
+            file_created_at="2026-06-02T00:00:00Z",
+            updated_at="2026-06-02T00:00:00Z",
+            duration_seconds=5.0,
+        )
+        store.replace_transcript("silent", [], indexed_at=NOW, has_audio=False)
+        store.upsert_asset(
+            "gone",
+            original_file_name="gone.mp4",
+            file_created_at="2026-06-03T00:00:00Z",
+            updated_at="2026-06-03T00:00:00Z",
+        )
+        store.set_asset_status("gone", "unavailable", "HTTP 404")
+
+    app = create_app(seeded, immich_transport=immich_transport(), ml_transport=ml_transport(CANDLES))
+    with TestClient(app) as client:
+        detail = client.get("/api/assets/birthday")
+        assert detail.status_code == 200
+        data = detail.json()
+        assert data["asset_id"] == "birthday"
+        assert data["duration"] == "15:30"
+        assert data["albums"] == ["Family 2026"]
+        assert data["video_url"] == "/api/videos/birthday"
+        assert data["subtitles_url"] == "/api/assets/birthday/subtitles.vtt"
+        assert data["immich_url"] == "http://immich.test/photos/birthday"
+        assert [s["scene_index"] for s in data["scenes"]] == [0, 1]
+        assert data["scenes"][1]["people"] == ["Anna", "Tom"]
+        assert len(data["transcript_segments"]) == 3
+
+        vtt = client.get("/api/assets/birthday/subtitles.vtt")
+        assert vtt.status_code == 200
+        assert vtt.headers["content-type"].startswith("text/vtt")
+        assert vtt.headers["cache-control"] == "no-store"
+        assert vtt.headers["x-content-type-options"] == "nosniff"
+        assert vtt.text.startswith("WEBVTT\n\n")
+        assert "00:07:43.000 --> 00:07:46.000\nhappy birthday to you" in vtt.text
+
+        empty_vtt = client.get("/api/assets/silent/subtitles.vtt")
+        assert empty_vtt.status_code == 200
+        assert empty_vtt.text == "WEBVTT\n\n"
+
+        for bad_id in ("missing", "gone", "bad..id"):
+            assert client.get(f"/api/assets/{bad_id}").status_code == 404
+            assert client.get(f"/api/assets/{bad_id}/subtitles.vtt").status_code == 404
+
+
+def test_search_endpoint_supports_grouping_pagination_and_sort(seeded: Config) -> None:
+    app = create_app(seeded, immich_transport=immich_transport(), ml_transport=ml_transport(CANDLES))
+    with TestClient(app) as client:
+        grouped = client.get("/api/search", params={"q": "candles", "group_by": "video"}).json()
+        assert grouped["group_by"] == "video"
+        assert grouped["total"] == 1
+        assert grouped["has_more"] is False
+        assert grouped["hits"][0]["more_in_video"] == 1
+
+        page1 = client.get("/api/search", params={"q": "candles", "limit": 1, "offset": 0}).json()
+        page2 = client.get("/api/search", params={"q": "candles", "limit": 1, "offset": 1}).json()
+        assert page1["total"] == 2
+        assert page1["has_more"] is True
+        assert page2["offset"] == 1
+        assert page2["has_more"] is False
+        assert page1["hits"][0]["scene_id"] != page2["hits"][0]["scene_id"]
+
+        browsed = client.get("/api/search", params={"album": "Family 2026", "sort": "oldest"}).json()
+        assert browsed["sort"] == "oldest"
+        assert browsed["total"] == 2
+
+        assert client.get("/api/search", params={"q": "candles", "group_by": "bad"}).status_code == 400
+        assert client.get("/api/search", params={"album": "Family 2026", "sort": "bad"}).status_code == 400
+        assert client.get("/api/search", params={"q": "candles", "offset": -1}).status_code == 422
