@@ -56,6 +56,7 @@ Homepage = "https://github.com/Booyaka101/immich-moments"
 Repository = "https://github.com/Booyaka101/immich-moments"
 Issues = "https://github.com/Booyaka101/immich-moments/issues"
 Changelog = "https://github.com/Booyaka101/immich-moments/blob/main/CHANGELOG.md"
+Sponsor = "https://github.com/sponsors/Booyaka101"
 
 [project.scripts]
 immich-moments = "immich_moments.cli:main"

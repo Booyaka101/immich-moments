@@ -798,6 +798,10 @@ The slow tests download a Whisper model and run it against a generated fixture v
 pytest -m slow
 ```
 
+## Support
+
+If `immich-moments` saves you time digging through home videos, you can [sponsor the project on GitHub](https://github.com/sponsors/Booyaka101) (one-time tip jars or monthly tiers).
+
 ## Licence
 
 MIT.
