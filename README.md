@@ -74,7 +74,7 @@ Immich's own compose file:
 ```yaml
 services:
   immich-moments:
-    image: ghcr.io/booyaka101/immich-moments:1.4.0
+    image: ghcr.io/booyaka101/immich-moments:1.5.0
     environment:
       IMMICH_URL: http://immich-server:2283
       IMMICH_PUBLIC_URL: http://localhost:2283   # where your browser reaches Immich
