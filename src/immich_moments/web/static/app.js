@@ -20,6 +20,7 @@ const datePresets = document.getElementById("date-presets");
 const blendPresets = document.getElementById("blend-presets");
 const groupToggle = document.getElementById("group-toggle");
 const sortControl = document.getElementById("sort-control");
+const filtersBadge = document.getElementById("filters-badge");
 const pager = document.getElementById("pager");
 const pagerSummary = document.getElementById("pager-summary");
 const loadMoreBtn = document.getElementById("load-more");
@@ -298,6 +299,18 @@ function syncDatePresets() {
     if (r === "1y") return !until.value && since.value === d365;
     return !hasRange;
   });
+  syncFilterBadge();
+}
+
+function syncFilterBadge() {
+  if (!filtersBadge) return;
+  const count =
+    active.length +
+    (since.value || until.value ? 1 : 0) +
+    (weight.value !== DEFAULT_WEIGHT ? 1 : 0) +
+    (like ? 1 : 0);
+  filtersBadge.hidden = count === 0;
+  filtersBadge.textContent = String(count);
 }
 
 function syncGroupToggle() {
@@ -507,11 +520,13 @@ function drawFilters() {
       chip(`${filter.name} ✕`, `Stop filtering on ${filter.name}`, () => removeFilter(filter), "chip active"),
     );
   }
+  syncFilterBadge();
 }
 
 function showWeight() {
   weightValue.textContent = Number(weight.value).toFixed(2);
   syncBlendPresets();
+  syncFilterBadge();
 }
 
 function baseFilterParams() {
@@ -739,76 +754,70 @@ function showEmpty() {
   landing.id = "landing";
   landing.className = "landing";
 
-  const hero = document.createElement("section");
-  hero.className = "landing-hero";
-  const heading = document.createElement("h2");
-  heading.textContent = "Search your own footage";
-  const detail = text("p", "detail", "Describe what you saw, quote what was said, or jump straight into a person, album, or recent video.");
-  hero.append(heading, detail);
+  const indexBox = document.createElement("section");
+  indexBox.className = "landing-index";
+  indexBox.setAttribute("aria-label", "Quick browse");
+
+  if (overviewData?.top_people?.length) {
+    indexBox.append(buildIndexRow("People", overviewData.top_people, (item) =>
+      indexLink(item.name, item.scenes, `Only scenes with ${item.name}`, () => addFilter("person", item.name)),
+    ));
+  }
+  if (overviewData?.top_albums?.length) {
+    indexBox.append(buildIndexRow("Albums", overviewData.top_albums, (item) =>
+      indexLink(item.name, item.videos, `Only videos in ${item.name}`, () => addFilter("album", item.name)),
+    ));
+  }
 
   const labels = overviewData?.top_labels?.length
-    ? overviewData.top_labels.map((item) => item.label)
+    ? overviewData.top_labels.slice(0, 8).map((item) => item.label)
     : EXAMPLES;
-  const examples = document.createElement("div");
-  examples.className = "chips";
-  for (const label of labels) {
-    examples.append(
-      chip(label, `Search for ${label}`, () => {
-        box.value = label;
-        clearLike();
-        run();
-      }),
-    );
-  }
-  hero.append(examples);
-  landing.append(hero);
-
-  const hasPeople = Boolean(overviewData?.top_people?.length);
-  const hasAlbums = Boolean(overviewData?.top_albums?.length);
-  if (hasPeople || hasAlbums) {
-    const grid = document.createElement("div");
-    grid.className = "landing-grid";
-    if (hasPeople) {
-      grid.append(landingChipPanel("People", overviewData.top_people, (item) =>
-        chip(`${item.name} (${item.scenes})`, `Only scenes with ${item.name}`, () => addFilter("person", item.name)),
-      ));
-    }
-    if (hasAlbums) {
-      grid.append(landingChipPanel("Albums", overviewData.top_albums, (item) =>
-        chip(`${item.name} (${item.videos})`, `Only videos in ${item.name}`, () => addFilter("album", item.name)),
-      ));
-    }
-    landing.append(grid);
-  }
+  indexBox.append(buildIndexRow("Scenes", labels, (label) =>
+    chip(label, `Search for ${label}`, () => {
+      box.value = label;
+      clearLike();
+      run();
+    }, "scene-tag"),
+  ));
+  landing.append(indexBox);
 
   if (overviewData?.recent_videos?.length) {
-    const panel = document.createElement("section");
-    panel.className = "landing-panel";
-    const h3 = document.createElement("h3");
-    h3.textContent = "Recent videos";
+    const recent = document.createElement("section");
+    recent.className = "recent-section";
+    const h2 = document.createElement("h2");
+    h2.textContent = "Recent footage";
     const strip = document.createElement("div");
     strip.id = "recent-videos";
     strip.className = "recent-strip";
     for (const video of overviewData.recent_videos) {
       strip.append(recentVideoCard(video));
     }
-    panel.append(h3, strip);
-    landing.append(panel);
+    recent.append(h2, strip);
+    landing.append(recent);
   }
 
   results.replaceChildren(landing);
 }
 
-function landingChipPanel(headingText, items, makeChip) {
-  const panel = document.createElement("section");
-  panel.className = "landing-panel";
-  const h3 = document.createElement("h3");
-  h3.textContent = headingText;
+function buildIndexRow(headingText, items, makeItem) {
   const row = document.createElement("div");
-  row.className = "chips";
-  for (const item of items) row.append(makeChip(item));
-  panel.append(h3, row);
-  return panel;
+  row.className = "index-row";
+  row.append(text("span", "index-heading", headingText));
+  const list = document.createElement("div");
+  list.className = "index-items";
+  for (const item of items) list.append(makeItem(item));
+  row.append(list);
+  return row;
+}
+
+function indexLink(label, count, titleText, onClick) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "index-link";
+  btn.title = titleText;
+  btn.append(document.createTextNode ? document.createTextNode(label) : label, text("span", "index-count", String(count)));
+  btn.addEventListener("click", onClick);
+  return btn;
 }
 
 function recentVideoCard(video) {
@@ -831,6 +840,9 @@ function recentVideoCard(video) {
   if (video.duration) {
     frame.append(text("span", "stamp", video.duration));
   }
+  const playBadge = text("span", "play-badge", "▶");
+  playBadge.setAttribute("aria-hidden", "true");
+  frame.append(playBadge);
 
   const info = document.createElement("div");
   info.className = "recent-info";
@@ -983,17 +995,30 @@ function card(hit) {
 
   const body = document.createElement("div");
   body.className = "body";
-  if (hit.label) body.append(text("div", "label", hit.label));
-  body.append(text("div", "file", hit.file_name));
 
+  const head = document.createElement("div");
+  head.className = "hit-head";
+  head.append(text("div", "label", hit.label || `Scene ${hit.scene_index}`), why(hit));
+  body.append(head);
+
+  const sub = document.createElement("div");
+  sub.className = "hit-sub";
+  sub.append(text("span", "file", hit.file_name));
   if (hit.people?.length) {
-    const chips = document.createElement("div");
-    chips.className = "chips";
+    const peopleRow = document.createElement("span");
+    peopleRow.className = "inline-people";
     for (const person of hit.people) {
-      chips.append(chip(person, `Only scenes with ${person}`, () => addFilter("person", person)));
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "inline-person";
+      btn.textContent = person;
+      btn.title = `Only scenes with ${person}`;
+      btn.addEventListener("click", () => addFilter("person", person));
+      peopleRow.append("· ", btn);
     }
-    body.append(chips);
+    sub.append(peopleRow);
   }
+  body.append(sub);
 
   if (hit.transcript) {
     const said = document.createElement("blockquote");
@@ -1004,38 +1029,38 @@ function card(hit) {
     body.append(said);
   }
 
-  body.append(why(hit));
-
   const links = document.createElement("div");
   links.className = "links";
   const play = document.createElement("button");
   play.type = "button";
   play.className = "more play-moment";
-  play.textContent = "Play moment";
+  play.textContent = "Watch";
+  play.setAttribute("aria-label", `Watch ${hit.file_name} at ${hit.timestamp}`);
   play.addEventListener("click", () => openTheaterFromHit(hit, play));
-  links.append(play);
+
+  const more = document.createElement("button");
+  more.type = "button";
+  more.className = "more";
+  more.textContent = "Similar";
+  more.title = "Scenes that look like this one";
+  more.addEventListener("click", () => showLike(hit));
+  links.append(play, text("span", "sep", "·"), more);
 
   if (currentGroup === "video" && (hit.more_in_video || 0) > 0) {
     const moreInVideo = document.createElement("button");
     moreInVideo.type = "button";
     moreInVideo.className = "more more-in-video";
-    moreInVideo.textContent = `+${hit.more_in_video} more in this video`;
+    moreInVideo.textContent = `+${hit.more_in_video} in video`;
     moreInVideo.addEventListener("click", () => openTheaterFromHit(hit, moreInVideo));
-    links.append(moreInVideo);
+    links.append(text("span", "sep", "/"), moreInVideo);
   }
 
   const link = document.createElement("a");
   link.href = hit.immich_url;
   link.target = "_blank";
   link.rel = "noopener";
-  link.textContent = `Open in Immich · ${hit.timestamp}`;
-  const more = document.createElement("button");
-  more.type = "button";
-  more.className = "more";
-  more.textContent = "more like this";
-  more.title = "Scenes that look like this one";
-  more.addEventListener("click", () => showLike(hit));
-  links.append(link, more);
+  link.textContent = "Immich ↗";
+  links.append(link);
   body.append(links);
 
   node.append(body);
@@ -1049,21 +1074,21 @@ function why(hit) {
   const marks = document.createElement("div");
   marks.className = "signals";
   if (hit.visual_score) {
-    marks.append(tag("picture", "vision", `CLIP cosine ${hit.visual_score.toFixed(3)}`));
+    marks.append(signalDot("vision", `Vision match (CLIP ${hit.visual_score.toFixed(3)})`));
   }
   if (hit.text_score) {
-    marks.append(tag("speech", "speech", "matched the transcript"));
+    marks.append(signalDot("speech", "Speech match (transcript)"));
   }
   row.append(marks);
   row.append(text("span", "score", hit.score ? hit.score.toFixed(3) : (hit.file_created_at || "").slice(0, 10)));
   return row;
 }
 
-function tag(label, className, titleText) {
+function signalDot(className, titleText) {
   const node = document.createElement("span");
   node.className = `signal ${className}`;
-  node.textContent = label;
   node.title = titleText;
+  node.setAttribute("aria-label", titleText);
   return node;
 }
 
@@ -1319,14 +1344,13 @@ function renderTheaterScenes(scenes, fileName) {
 
     jumpBtn.append(thumbWrap);
     jumpBtn.append(text("span", "scene-label", scene.label || `Scene ${scene.scene_index}`));
-    if (scene.people?.length) {
-      jumpBtn.append(text("span", "scene-people", scene.people.join(", ")));
-    }
 
     const likeBtn = document.createElement("button");
     likeBtn.type = "button";
     likeBtn.className = "scene-like";
-    likeBtn.textContent = "More like this";
+    likeBtn.textContent = "Similar";
+    likeBtn.title = "Scenes that look like this one";
+    likeBtn.setAttribute("aria-label", `More like scene ${scene.scene_index}`);
     likeBtn.addEventListener("click", () => {
       closeTheater();
       showLike({

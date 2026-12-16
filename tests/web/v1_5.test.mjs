@@ -174,7 +174,7 @@ function createHarness({
     ["people", "select"], ["albums", "select"], ["since", "input"], ["until", "input"],
     ["filters", "div"], ["results", "div"], ["hint", "p"], ["theme", "button"],
     ["index-health", "span"], ["health-pill", "button"], ["health-summary", "p"], ["health-problems", "ul"],
-    ["date-presets", "span"], ["blend-presets", "span"], ["group-toggle", "span"], ["sort-control", "span"],
+    ["date-presets", "span"], ["blend-presets", "span"], ["group-toggle", "span"], ["sort-control", "span"], ["filters-badge", "span"],
     ["pager", "div"], ["pager-summary", "span"], ["load-more", "button"],
     ["theater", "dialog"], ["theater-title", "h2"], ["theater-meta", "p"], ["theater-close", "button"],
     ["theater-video", "video"], ["theater-track", "track"], ["theater-video-error", "p"],
@@ -328,7 +328,9 @@ test("template, css, and js contain zero em dashes and zero innerHTML", () => {
   assert.match(htmlSource, /<track id="theater-track" kind="subtitles"/);
   assert.match(cssSource, /forced-colors:\s*active/);
   assert.match(cssSource, /pointer:\s*coarse/);
-  assert.match(cssSource, /scroll-padding-top:\s*190px/);
+  assert.match(cssSource, /scroll-padding-top:\s*132px/);
+  assert.equal(cssSource.includes("radial-gradient"), false, "no radial top glow");
+  assert.equal(cssSource.includes("dashed"), false, "no dashed borders");
 });
 
 test("highlightText creates safe mark elements without HTML injection", () => {
@@ -521,12 +523,15 @@ test("blend and date presets sync aria-pressed and trigger search", async () => 
   });
   await setImmediate();
 
+  // Blend presets update weight and filters-badge
   page.nodes.get("q").value = "cake";
   const speechBtn = page.nodes.get("blend-presets").querySelectorAll("button")[0];
   page.nodes.get("blend-presets").dispatchEvent({ type: "click", target: speechBtn });
   await setImmediate();
   assert.equal(page.nodes.get("weight").value, "0.00");
   assert.equal(speechBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(page.nodes.get("filters-badge").hidden, false);
+  assert.equal(page.nodes.get("filters-badge").textContent, "1");
 
   const d30Btn = page.nodes.get("date-presets").querySelectorAll("button")[0];
   page.nodes.get("date-presets").dispatchEvent({ type: "click", target: d30Btn });
@@ -534,6 +539,7 @@ test("blend and date presets sync aria-pressed and trigger search", async () => 
   assert.notEqual(page.nodes.get("since").value, "");
   assert.equal(d30Btn.getAttribute("aria-pressed"), "true");
   assert.equal(page.nodes.get("date-presets").querySelectorAll("button")[2].getAttribute("aria-pressed"), "false");
+  assert.equal(page.nodes.get("filters-badge").textContent, "2");
 });
 
 test("deep-link URL opens theater directly and cleans URL on close", async () => {
