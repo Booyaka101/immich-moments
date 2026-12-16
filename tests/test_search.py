@@ -741,3 +741,60 @@ def test_a_filtered_search_makes_no_claim_about_the_library(seeded: Store, confi
         assert nothing_close(seeded, ml, hits, Filters(people=("Anna",)), 0.65) is False
         # Weight 0 never looks at a vector, so every cosine here is an unset field.
         assert nothing_close(seeded, ml, hits, Filters(), 0.0) is False
+
+
+def test_search_grouping_pagination_and_browse_sort(seeded: Store, config: Config) -> None:
+    with ml_returning(config, CANDLES) as ml:
+        all_scenes = search(seeded, ml, "candles", visual_weight=1.0, limit=10)
+        assert all_scenes.total == 4
+        assert all_scenes.has_more is False
+        assert all(hit.as_dict("http://immich.test")["more_in_video"] == 0 for hit in all_scenes)
+
+        page1 = search(seeded, ml, "candles", visual_weight=1.0, limit=2, offset=0)
+        page2 = search(seeded, ml, "candles", visual_weight=1.0, limit=2, offset=2)
+        assert page1.has_more is True
+        assert page2.has_more is False
+        assert [h.scene_id for h in page1 + page2] == [h.scene_id for h in all_scenes]
+
+        per_video = search(seeded, ml, "candles", visual_weight=1.0, group_by="video", limit=10)
+        assert per_video.total == 2
+        by_asset = {h.asset_id: h for h in per_video}
+        assert by_asset["birthday"].scene_index == 1
+        assert by_asset["birthday"].more_in_video == 2
+        assert by_asset["garden"].more_in_video == 0
+
+    newest = browse(seeded, Filters(), sort="newest", group_by="video")
+    oldest = browse(seeded, Filters(), sort="oldest", group_by="video")
+    assert [h.asset_id for h in newest] == ["birthday", "garden"]
+    assert [h.asset_id for h in oldest] == ["garden", "birthday"]
+    assert newest[0].scene_index == 0
+    assert newest[0].more_in_video == 2
+
+    paged_browse = browse(seeded, Filters(), sort="oldest", limit=2, offset=1)
+    assert paged_browse.total == 4
+    assert paged_browse.has_more is True
+    assert [(h.asset_id, h.scene_index) for h in paged_browse] == [("birthday", 0), ("birthday", 1)]
+
+    ids = scene_ids(seeded)
+    _ref, sim_grouped = similar(seeded, ids["a garden"], group_by="video")
+    assert sim_grouped.total == 1
+    assert sim_grouped[0].asset_id == "birthday"
+    assert sim_grouped[0].more_in_video == 2
+
+
+def test_nothing_close_stays_consistent_across_pages(seeded: Store, config: Config) -> None:
+    with ml_by_phrase(config, {"blowing out candles": CANDLES}, LUKEWARM) as ml:
+        page1 = search(seeded, ml, "blowing out candles", visual_weight=1.0, limit=2, offset=0)
+        page2 = search(seeded, ml, "blowing out candles", visual_weight=1.0, limit=2, offset=2)
+        assert nothing_close(seeded, ml, page1, Filters(), 1.0) is False
+        assert nothing_close(seeded, ml, page2, Filters(), 1.0) is False
+
+
+def test_invalid_search_options_raise_config_error(seeded: Store, config: Config) -> None:
+    with ml_returning(config, CANDLES) as ml:
+        with pytest.raises(ConfigError, match="group_by"):
+            search(seeded, ml, "candles", group_by="clip")
+        with pytest.raises(ConfigError, match="sort"):
+            browse(seeded, Filters(), sort="random")
+        with pytest.raises(ConfigError, match="offset"):
+            browse(seeded, Filters(), offset=-1)

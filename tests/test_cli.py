@@ -725,3 +725,132 @@ def test_index_cli_forwards_workers_shard_and_skip_discover(monkeypatch: pytest.
     assert seen["workers"] == 3
     assert seen["shard"] == (1, 4)
     assert seen["skip_discover"] is True
+
+
+def test_index_cli_forwards_retry_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_clients(monkeypatch)
+    monkeypatch.setattr(StubClient, "embed_text", lambda _self, _text: unit(1), raising=False)
+    seen: dict = {}
+
+    def capture(*_args, **kwargs):
+        seen.update(kwargs)
+        return IndexReport()
+
+    monkeypatch.setattr(cli_module, "run_index", capture)
+    result = runner.invoke(app, ["index", "--retry-failed"])
+    assert result.exit_code == 0, result.output
+    assert seen["retry_failed"] is True
+
+
+def test_search_cli_forwards_per_video_offset_and_sort(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    stub_clients(monkeypatch)
+    seed_index(tmp_path / "data", ["a garden"])
+    seen = capture_filters(monkeypatch)
+
+    code, _ = run(
+        "search",
+        "candles",
+        "--per-video",
+        "--offset",
+        "4",
+        "--sort",
+        "oldest",
+        monkeypatch=monkeypatch,
+    )
+    assert code == 1
+    assert seen["group_by"] == "video"
+    assert seen["offset"] == 4
+    assert seen["sort"] == "oldest"
+
+
+def test_search_cli_rejects_invalid_sort_before_connecting(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("invalid --sort must fail before connecting")
+
+    monkeypatch.setattr(cli_module, "_clients", unexpected)
+    code, _ = run("search", "candles", "--sort", "random", monkeypatch=monkeypatch)
+    assert code == ConfigError.exit_code
+    assert "sort" in capsys.readouterr().err
+
+
+def test_compact_cli_handles_missing_index_dry_run_and_compaction(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("compact must not contact Immich or ML")
+
+    monkeypatch.setattr(cli_module, "_clients", unexpected)
+
+    missing = runner.invoke(app, ["compact"])
+    assert missing.exit_code == 0
+    assert "No local index to compact." in missing.output
+
+    config = Config(data_dir=tmp_path / "data")
+    config.ensure_dirs()
+    with Store(config) as store:
+        store.check_model("clip", 8, reindex=False)
+        vectors = store.vectors()
+        for aid, seed in (("gone", 1), ("keep", 2)):
+            store.upsert_asset(
+                aid,
+                original_file_name=f"{aid}.mp4",
+                file_created_at="2026-06-01T00:00:00Z",
+                updated_at="2026-06-01T00:00:00Z",
+            )
+            store.replace_scenes(aid, [SceneRecord(0, 0.0, 5.0, vector=unit(seed))], vectors, indexed_at="t")
+        store.prune_assets(["keep"])
+
+    preview = runner.invoke(app, ["compact", "--dry-run"])
+    assert preview.exit_code == 0, preview.output
+    assert "1 dead row(s)" in preview.output
+    assert "No changes made." in preview.output
+
+    compacted = runner.invoke(app, ["compact"])
+    assert compacted.exit_code == 0, compacted.output
+    assert "reclaimed 1 dead row(s)" in compacted.output
+
+    already = runner.invoke(app, ["compact"])
+    assert already.exit_code == 0, already.output
+    assert "already compact" in already.output
+
+
+def test_export_cli_writes_vtt_and_srt_without_mangling_brackets(
+    monkeypatch: pytest.MonkeyPatch, capsys, tmp_path
+) -> None:
+    from immich_moments.store import TranscriptRecord
+
+    config = Config(data_dir=tmp_path / "data")
+    config.ensure_dirs()
+    with Store(config) as store:
+        store.upsert_asset(
+            "a1",
+            original_file_name="a1.mp4",
+            file_created_at="2026-06-01T00:00:00Z",
+            updated_at="2026-06-01T00:00:00Z",
+        )
+        store.replace_transcript(
+            "a1",
+            [TranscriptRecord(1.0, 3.5, "[music] happy & bright --> cue")],
+            indexed_at="t",
+            has_audio=True,
+        )
+
+    code, _ = run("export", "a1", monkeypatch=monkeypatch)
+    assert code == 0
+    out = capsys.readouterr().out
+    assert out == ("WEBVTT\n\n00:00:01.000 --> 00:00:03.500\n[music] happy &amp; bright --&gt; cue\n\n")
+
+    srt_file = tmp_path / "out.srt"
+    result = runner.invoke(app, ["export", "a1", "--format", "srt", "--output", str(srt_file)])
+    assert result.exit_code == 0, result.output
+    assert srt_file.read_text(encoding="utf-8") == (
+        "1\n00:00:01,000 --> 00:00:03,500\n[music] happy & bright --> cue\n\n"
+    )
+
+    bad_fmt, _ = run("export", "a1", "--format", "ass", monkeypatch=monkeypatch)
+    assert bad_fmt == ConfigError.exit_code
+    capsys.readouterr()
+
+    missing_asset, _ = run("export", "nope", monkeypatch=monkeypatch)
+    assert missing_asset == ConfigError.exit_code
+    assert "not in the index" in capsys.readouterr().err

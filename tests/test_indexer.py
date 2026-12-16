@@ -833,3 +833,76 @@ def test_indexer_passes_scene_hwaccel_config_to_detect_scenes(
     assert captured["hwaccel"] == "auto"
     assert captured["vaapi_device"] == "/dev/dri/renderD129"
     assert captured["detect_width"] == 960
+
+
+def test_run_index_skips_asset_after_max_failures_until_retry_failed(
+    config: Config, store: Store, colour_video: Path, labels_file: Path
+) -> None:
+    store.check_model("test-clip", DIM, reindex=False)
+    config.label_min_zscore = 1.0
+    config.max_failures = 2
+
+    def run_once(*, missing_audio_fail: bool, retry_failed: bool = False):
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path.endswith("/people"):
+                return httpx.Response(200, json={"people": [], "hasNextPage": False})
+            if path.endswith("/albums"):
+                return httpx.Response(200, json=[])
+            if path.endswith("/search/metadata"):
+                body = json.loads(request.content)
+                if int(body.get("page", 1)) > 1:
+                    return httpx.Response(200, json={"assets": {"items": [], "nextPage": None}})
+                return httpx.Response(
+                    200,
+                    json={
+                        "assets": {
+                            "items": [
+                                {
+                                    "id": ASSET_ID,
+                                    "originalFileName": "colour-cards.mp4",
+                                    "type": "VIDEO",
+                                    "duration": 18000,
+                                    "fileCreatedAt": "2026-06-01T12:00:00.000Z",
+                                    "updatedAt": "2026-06-01T12:00:00.000Z",
+                                }
+                            ],
+                            "nextPage": 2,
+                        }
+                    },
+                )
+            if path.endswith("/original"):
+                if missing_audio_fail:
+                    return httpx.Response(200, content=b"not a valid mp4")
+                return httpx.Response(200, content=colour_video.read_bytes())
+            raise AssertionError(f"unexpected {path}")
+
+        with (
+            ImmichClient(config, transport=httpx.MockTransport(handler)) as immich,
+            MLClient(config, "test-clip", "test-faces", transport=ml_transport()) as ml,
+        ):
+            return run_index(
+                config,
+                store,
+                immich,
+                ml,
+                since=None,
+                limit=None,
+                phases=("visual",),
+                labels_path=labels_file,
+                reindex=False,
+                retry_failed=retry_failed,
+            )
+
+    r1 = run_once(missing_audio_fail=True)
+    r2 = run_once(missing_audio_fail=True)
+    r3 = run_once(missing_audio_fail=True)
+    assert len(r1.failed) == 1
+    assert len(r2.failed) == 1
+    assert r3.failed == []  # capped after 2 failures
+    assert store.asset(ASSET_ID)["failure_count"] == 2
+
+    r4 = run_once(missing_audio_fail=False, retry_failed=True)
+    assert r4.visual_indexed == 1
+    assert store.asset(ASSET_ID)["failure_count"] == 0
+    assert store.asset(ASSET_ID)["status"] == "indexed"

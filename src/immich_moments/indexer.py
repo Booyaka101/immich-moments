@@ -385,6 +385,7 @@ def run_index(
     workers: int | None = None,
     shard: tuple[int, int] | None = None,
     skip_discover: bool = False,
+    retry_failed: bool = False,
     progress: Progress | None = None,
 ) -> IndexReport:
     effective_shard = parse_shard(config.shard) if shard is None else shard
@@ -409,6 +410,9 @@ def run_index(
         report.albums = indexer.refresh_albums()
         report.timing("albums").seconds = time.monotonic() - started
         report.timing("albums").assets = report.albums
+
+    if retry_failed:
+        store.reset_failed()
 
     if "visual" in phases:
         started = time.monotonic()
