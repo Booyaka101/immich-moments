@@ -2,7 +2,7 @@
   "title": "immich-moments",
   "repo_slug": "immich-moments",
   "category": "VIDEO SEARCH",
-  "meta_right": "v1.5.0 · PYTHON 3.12+ · MIT",
+  "meta_right": "v1.5.0 · PYTHON 3.12+ · AGPL-3.0",
   "tagline": "Scene, face, and speech search for the videos already in your Immich library. No fork, no database access.",
   "schematic": "media",
   "status": "ok",

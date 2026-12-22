@@ -17,7 +17,7 @@
   <a href="https://pypi.org/project/immich-moments/"><img alt="PyPI" src="https://img.shields.io/pypi/v/immich-moments?style=flat-square&label=pypi&labelColor=181816&color=c24d2c"></a>
   <img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-5c5a54?style=flat-square&labelColor=181816">
   <img alt="Immich tested v3.2.2" src="https://img.shields.io/badge/immich-v3.2.2-1f6f4a?style=flat-square&labelColor=181816">
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-5c5a54?style=flat-square&labelColor=181816"></a>
+  <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-5c5a54?style=flat-square&labelColor=181816"></a>
 </p>
 
 <p align="center">
@@ -791,4 +791,10 @@ If `immich-moments` saves you time digging through home videos, you can [sponsor
 
 ## Licence
 
-MIT.
+Dual-licensed under GNU AGPL-3.0-or-later ([LICENSE](LICENSE)) and a Commercial License.
+
+Copyright (c) 2026 Christo Bosch (Booyaka101).
+
+Previously published MIT releases remain available under MIT. Changes on `main` and future releases are licensed under AGPL-3.0-or-later unless covered by a commercial license.
+
+For commercial licensing inquiries, contact `cbosch101@gmail.com`.
