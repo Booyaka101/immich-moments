@@ -40,6 +40,8 @@ class ImmichClient:
         self.config = config
         self._last_request = 0.0
         self._throttle_lock = threading.Lock()
+        self.config_endpoint: str | None = None
+        self.search_shape: str | None = None
         self.client = httpx.Client(
             base_url=config.api_base,
             headers={
@@ -140,6 +142,9 @@ class ImmichClient:
     def put_json(self, url: str, payload: dict[str, Any]) -> Any:
         return _json(self.request("PUT", url, json=payload))
 
+    def patch_json(self, url: str, payload: dict[str, Any]) -> Any:
+        return _json(self.request("PATCH", url, json=payload))
+
     # ---- server ----------------------------------------------------------
 
     def server_version(self) -> str:
@@ -148,26 +153,64 @@ class ImmichClient:
             return f"v{data['major']}.{data.get('minor', 0)}.{data.get('patch', 0)}"
         return "unknown"
 
-    def system_config(self) -> dict[str, Any]:
-        data = self.get_json("/system-config")
+    def server_features(self) -> dict[str, Any]:
+        """Feature flags from the public endpoint, or empty when an older server lacks it."""
+        try:
+            data = self.get_json("/server/features")
+        except ImmichError as exc:
+            if exc.status in (404, 405):
+                return {}
+            raise
         if not isinstance(data, dict):
-            raise ImmichError("GET /api/system-config did not return an object")
+            raise ImmichError("GET /api/server/features did not return an object")
         return data
 
-    def model_names(self) -> tuple[str, str]:
+    def system_config(self) -> dict[str, Any]:
+        """Read admin config from /admin/config, falling back to deprecated /system-config."""
+        primary_error: ImmichError | None = None
+        try:
+            data = self.get_json("/admin/config")
+            endpoint = "/admin/config"
+        except ImmichError as exc:
+            if exc.status not in (403, 404):
+                raise
+            primary_error = exc
+            try:
+                data = self.get_json("/system-config")
+                endpoint = "/system-config"
+            except ImmichError as fallback_exc:
+                if fallback_exc.status == 404 and primary_error.status == 403:
+                    raise primary_error from fallback_exc
+                if fallback_exc.status == 403:
+                    raise ImmichError(
+                        "Immich rejected the API key (403) reading server config. Use an admin API key "
+                        "with adminConfig.read (or systemConfig.read on older servers).",
+                        status=403,
+                        url=fallback_exc.url,
+                    ) from fallback_exc
+                raise
+        if not isinstance(data, dict):
+            raise ImmichError(f"GET /api{endpoint} did not return an object")
+        self.config_endpoint = endpoint
+        return data
+
+    def model_names(self, data: dict[str, Any] | None = None) -> tuple[str, str]:
         """(clip model, facial recognition model) as the server has them configured."""
-        machine_learning = self.system_config().get("machineLearning") or {}
+        config_data = self.system_config() if data is None else data
+        machine_learning = config_data.get("machineLearning") or {}
         clip = (machine_learning.get("clip") or {}).get("modelName")
         face = (machine_learning.get("facialRecognition") or {}).get("modelName")
         if not clip or not face:
             raise ImmichError(
-                "system-config has no machineLearning.clip.modelName / "
-                "machineLearning.facialRecognition.modelName. Is the API key an admin key?"
+                "server config has no machineLearning.clip.modelName / "
+                "machineLearning.facialRecognition.modelName. "
+                "Is the API key an admin key with adminConfig.read?"
             )
         return clip, face
 
-    def face_thresholds(self) -> tuple[float, float]:
-        facial = (self.system_config().get("machineLearning") or {}).get("facialRecognition") or {}
+    def face_thresholds(self, data: dict[str, Any] | None = None) -> tuple[float, float]:
+        config_data = self.system_config() if data is None else data
+        facial = (config_data.get("machineLearning") or {}).get("facialRecognition") or {}
         return float(facial.get("minScore", 0.7)), float(facial.get("maxDistance", 0.5))
 
     # ---- assets ----------------------------------------------------------
@@ -175,14 +218,13 @@ class ImmichClient:
     def iter_videos(
         self, *, updated_after: str | None = None, album_id: str | None = None
     ) -> Iterator[dict[str, Any]]:
-        """Page through every video asset, newest first.
+        """Page through every non-trashed, non-locked video asset.
 
-        Immich deprecated the flat search fields in v3.2.0 in favour of a structured `filter`
-        tree, but kept them working. The flat shape is sent first because it is the only one
-        older servers understand; a 400 means the server has dropped it, so we switch to the
-        cursor-paged structured shape and carry on.
+        Immich v3.2+ and v4 use a structured `filter` tree with keyset `cursor` pagination,
+        avoiding offset drift and deprecated flat fields. On a page-1 400 from older servers,
+        fall back to the legacy flat `page`/`nextPage` shape.
         """
-        structured = False
+        structured = True
         page, cursor = 1, None
         seen_cursors: set[str] = set()
         while True:
@@ -192,9 +234,9 @@ class ImmichClient:
                     _search_body(structured, page, cursor, updated_after, album_id),
                 )
             except ImmichError as exc:
-                if structured or page != 1 or exc.status != 400:
+                if not structured or cursor is not None or exc.status != 400:
                     raise
-                structured = True
+                structured = False
                 continue
             if not isinstance(body, dict):
                 raise ImmichError("POST /api/search/metadata did not return an object")
@@ -205,6 +247,7 @@ class ImmichClient:
                 for item in items
             ):
                 raise ImmichError("POST /api/search/metadata returned an invalid asset page")
+            self.search_shape = "structured" if structured else "flat"
             if structured:
                 cursor = bucket.get("nextCursor")
                 if cursor is not None:
@@ -296,7 +339,14 @@ class ImmichClient:
         return destination
 
     def update_asset(self, asset_id: str, **fields: Any) -> dict[str, Any]:
-        return self.put_json(f"/assets/{asset_id}", fields)
+        """Update an asset via PATCH (canonical in v4), falling back to PUT on pre-v3 servers."""
+        try:
+            return self.patch_json(f"/assets/{asset_id}", fields)
+        except ImmichError as exc:
+            # Only fall back for a missing route, never for a deleted asset returning 404.
+            if exc.status == 405 or (exc.status == 404 and "cannot patch" in str(exc).lower()):
+                return self.put_json(f"/assets/{asset_id}", fields)
+            raise
 
     # ---- people ----------------------------------------------------------
 
@@ -376,7 +426,12 @@ def _search_body(
 ) -> dict[str, Any]:
     body: dict[str, Any] = {"withExif": False, "size": PAGE_SIZE}
     if structured:
-        filters: dict[str, Any] = {"type": {"eq": "VIDEO"}}
+        filters: dict[str, Any] = {
+            "type": {"eq": "VIDEO"},
+            # Structured search omits the deleted/locked defaults that legacy flat search applied.
+            "trashedAt": {"eq": None},
+            "visibility": {"ne": "locked"},
+        }
         if updated_after:
             filters["updatedAt"] = {"gt": updated_after}
         if album_id:

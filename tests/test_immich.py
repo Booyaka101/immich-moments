@@ -34,15 +34,66 @@ def json_response(payload, status: int = 200) -> httpx.Response:
 
 
 def test_server_version_and_models(config: Config) -> None:
+    seen: list[str] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
         if request.url.path.endswith("/server/version"):
             return json_response(RECORDED["server_version"])
-        return json_response(RECORDED["system_config"])
+        if request.url.path.endswith("/admin/config"):
+            return json_response(RECORDED["system_config"])
+        raise AssertionError(f"unexpected path {request.url.path}")
 
     with client(config, handler) as immich:
         assert immich.server_version() == "v3.2.2"
+        server_config = immich.system_config()
+        assert immich.config_endpoint == "/admin/config"
+        assert immich.model_names(server_config) == ("ViT-B-32__openai", "buffalo_l")
+        assert immich.face_thresholds(server_config) == (0.7, 0.5)
+    assert seen == ["/api/server/version", "/api/admin/config"]
+
+
+@pytest.mark.parametrize("primary_status", [403, 404])
+def test_system_config_falls_back_to_legacy_endpoint(config: Config, primary_status: int) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path.endswith("/admin/config"):
+            return json_response({"message": "unavailable"}, status=primary_status)
+        return json_response(RECORDED["system_config"])
+
+    with client(config, handler) as immich:
         assert immich.model_names() == ("ViT-B-32__openai", "buffalo_l")
-        assert immich.face_thresholds() == (0.7, 0.5)
+        assert immich.config_endpoint == "/system-config"
+    assert seen == ["/api/admin/config", "/api/system-config"]
+
+
+def test_system_config_preserves_403_when_legacy_endpoint_is_removed(config: Config) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        status = 403 if request.url.path.endswith("/admin/config") else 404
+        return json_response({"message": "forbidden" if status == 403 else "not found"}, status=status)
+
+    with client(config, handler) as immich, pytest.raises(ImmichError) as error:
+        immich.system_config()
+    assert error.value.status == 403
+
+
+def test_system_config_explains_permissions_when_both_endpoints_forbid(config: Config) -> None:
+    with (
+        client(config, lambda _r: json_response({"message": "forbidden"}, status=403)) as immich,
+        pytest.raises(ImmichError, match=r"adminConfig\.read") as error,
+    ):
+        immich.system_config()
+    assert error.value.status == 403
+
+
+def test_server_features_returns_flags_or_empty_when_missing(config: Config) -> None:
+    flags = {"smartSearch": True, "facialRecognition": False}
+    with client(config, lambda _r: json_response(flags)) as immich:
+        assert immich.server_features() == flags
+    with client(config, lambda _r: json_response({"message": "not found"}, status=404)) as immich:
+        assert immich.server_features() == {}
 
 
 @pytest.mark.parametrize("download", [False, True])
@@ -77,18 +128,19 @@ def test_model_names_without_admin_rights(config: Config) -> None:
 def test_iter_videos_follows_continuation_on_an_empty_page(config: Config) -> None:
     pages = iter(
         [
-            {"assets": {"items": [], "nextPage": "2"}},
-            {"assets": {"items": [{"id": "keep"}], "nextPage": None}},
+            {"assets": {"items": [], "nextCursor": "cur-2"}},
+            {"assets": {"items": [{"id": "keep"}], "nextCursor": None}},
         ]
     )
     with client(config, lambda _: json_response(next(pages))) as immich:
         assert list(immich.iter_videos()) == [{"id": "keep"}]
+        assert immich.search_shape == "structured"
 
 
 def test_iter_videos_does_not_switch_formats_after_the_first_page(config: Config) -> None:
     pages = iter(
         [
-            json_response({"assets": {"items": [{"id": "keep"}], "nextPage": 2}}),
+            json_response({"assets": {"items": [{"id": "keep"}], "nextCursor": "cur-2"}}),
             json_response({"message": "bad request"}, 400),
         ]
     )
@@ -99,7 +151,7 @@ def test_iter_videos_does_not_switch_formats_after_the_first_page(config: Config
 
 def test_iter_videos_rejects_a_repeated_cursor(config: Config) -> None:
     page = {"assets": {"items": [{"id": "keep"}], "nextCursor": "repeat"}}
-    pages = iter([json_response({"message": "bad request"}, 400), json_response(page), json_response(page)])
+    pages = iter([json_response(page), json_response(page)])
     with (
         client(config, lambda _: next(pages)) as immich,
         pytest.raises(ImmichError, match="repeated nextCursor"),
@@ -107,12 +159,46 @@ def test_iter_videos_rejects_a_repeated_cursor(config: Config) -> None:
         list(immich.iter_videos())
 
 
-def test_iter_videos_pages_the_flat_shape(config: Config) -> None:
+def test_iter_videos_pages_the_structured_shape_first(config: Config) -> None:
+    """v3.2+ and v4 use keyset cursor pagination and need explicit trashed/locked guards."""
     seen: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         seen.append(body)
+        if "cursor" not in body:
+            page = dict(RECORDED["search_page"])
+            page["assets"] = {
+                "count": len(page["assets"]["items"]),
+                "items": page["assets"]["items"],
+                "nextCursor": "cur-2",
+            }
+            return json_response(page)
+        return json_response({"assets": {"count": 0, "items": [], "nextCursor": None}})
+
+    with client(config, handler) as immich:
+        videos = list(immich.iter_videos(updated_after="2026-01-01T00:00:00Z"))
+        assert immich.search_shape == "structured"
+
+    assert [v["originalFileName"] for v in videos] == ["umbra-short.mp4", "rotated_phone_clip.mp4"]
+    assert seen[0]["filter"] == {
+        "type": {"eq": "VIDEO"},
+        "trashedAt": {"eq": None},
+        "visibility": {"ne": "locked"},
+        "updatedAt": {"gt": "2026-01-01T00:00:00Z"},
+    }
+    assert seen[1]["cursor"] == "cur-2"
+
+
+def test_iter_videos_falls_back_to_the_flat_shape(config: Config) -> None:
+    """An older server (< v3.2) rejects `filter` with 400; we switch to flat paging."""
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body)
+        if "filter" in body:
+            return json_response({"message": ["property filter should not exist"]}, status=400)
         if body["page"] == 1:
             page = dict(RECORDED["search_page"])
             page["assets"] = dict(page["assets"], nextPage=2)
@@ -120,35 +206,14 @@ def test_iter_videos_pages_the_flat_shape(config: Config) -> None:
         return json_response({"assets": {"items": [], "nextPage": None}})
 
     with client(config, handler) as immich:
-        videos = list(immich.iter_videos())
-
-    assert [v["originalFileName"] for v in videos] == ["umbra-short.mp4", "rotated_phone_clip.mp4"]
-    assert [b["page"] for b in seen] == [1, 2]
-    assert all(b["type"] == "VIDEO" for b in seen)
-
-
-def test_iter_videos_falls_back_to_the_structured_filter(config: Config) -> None:
-    """A v3.2+ server that has dropped the flat fields answers 400; we switch and use the cursor."""
-    seen: list[dict] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        seen.append(body)
-        if "filter" not in body:
-            return json_response({"message": ["property type should not exist"]}, status=400)
-        if "cursor" not in body:
-            page = dict(RECORDED["search_page"])
-            page["assets"] = dict(page["assets"], nextCursor="cur-2")
-            return json_response(page)
-        return json_response({"assets": {"items": [], "nextCursor": None}})
-
-    with client(config, handler) as immich:
         videos = list(immich.iter_videos(updated_after="2026-01-01T00:00:00Z"))
+        assert immich.search_shape == "flat"
 
     assert len(videos) == 2
-    assert seen[0]["type"] == "VIDEO"
-    assert seen[1]["filter"] == {"type": {"eq": "VIDEO"}, "updatedAt": {"gt": "2026-01-01T00:00:00Z"}}
-    assert seen[2]["cursor"] == "cur-2"
+    assert "filter" in seen[0]
+    assert seen[1]["type"] == "VIDEO"
+    assert seen[1]["updatedAfter"] == "2026-01-01T00:00:00Z"
+    assert [b["page"] for b in seen[1:]] == [1, 2]
 
 
 def test_rate_limit_is_retried_and_honours_retry_after(config: Config, no_backoff_sleep: list[float]) -> None:
@@ -309,9 +374,9 @@ def test_the_tags_an_asset_already_carries_are_read_back(config: Config) -> None
         assert immich.asset_annotations("a1").tags == {"moments/people/Anna"}
 
 
-@pytest.mark.parametrize("flat_fields_work", [True, False])
+@pytest.mark.parametrize("structured_works", [True, False])
 def test_album_members_are_asked_for_in_whichever_shape_the_server_takes(
-    config: Config, flat_fields_work: bool
+    config: Config, structured_works: bool
 ) -> None:
     """v3.2 stopped embedding assets in the album detail, so membership is a filtered search."""
     seen: list[dict] = []
@@ -319,17 +384,95 @@ def test_album_members_are_asked_for_in_whichever_shape_the_server_takes(
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         seen.append(body)
-        if "filter" not in body and not flat_fields_work:
-            return json_response({"message": ["property albumIds should not exist"]}, status=400)
+        if "filter" in body and not structured_works:
+            return json_response({"message": ["property filter should not exist"]}, status=400)
         return json_response(RECORDED["search_page"])
 
     with client(config, handler) as immich:
         assert len(immich.album_video_ids("al1")) == 2
 
-    if flat_fields_work:
-        assert seen[-1]["albumIds"] == ["al1"]
-    else:
+    if structured_works:
         assert seen[-1]["filter"]["albumIds"] == {"any": ["al1"]}
+        assert seen[-1]["filter"]["trashedAt"] == {"eq": None}
+        assert seen[-1]["filter"]["visibility"] == {"ne": "locked"}
+    else:
+        assert seen[-1]["albumIds"] == ["al1"]
+
+
+def test_update_asset_uses_patch_and_falls_back_only_for_missing_route(config: Config) -> None:
+    methods: list[str] = []
+
+    def patch_ok(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        return json_response({"id": "a1"})
+
+    with client(config, patch_ok) as immich:
+        assert immich.update_asset("a1", description="hello") == {"id": "a1"}
+    assert methods == ["PATCH"]
+
+    for status, message in ((405, "Method Not Allowed"), (404, "Cannot PATCH /api/assets/a1")):
+        recorded: list[str] = []
+
+        def fallback(
+            request: httpx.Request,
+            status: int = status,
+            message: str = message,
+            recorded: list[str] = recorded,
+        ) -> httpx.Response:
+            recorded.append(request.method)
+            if request.method == "PATCH":
+                return json_response({"message": message}, status=status)
+            return json_response({"id": "a1"})
+
+        with client(config, fallback) as immich:
+            assert immich.update_asset("a1", description="hello") == {"id": "a1"}
+        assert recorded == ["PATCH", "PUT"]
+
+    methods = []
+
+    def deleted_asset(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        return json_response({"message": "Asset not found"}, status=404)
+
+    with client(config, deleted_asset) as immich, pytest.raises(ImmichError) as error:
+        immich.update_asset("gone", description="hello")
+    assert error.value.status == 404
+    assert methods == ["PATCH"]
+
+
+def test_v4_response_contract_without_total_and_with_nullable_fields(config: Config) -> None:
+    """Immich v4 removed `assets.total`, defaults to SigLIP2, and allows null empty strings."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/admin/config"):
+            return json_response(
+                {
+                    "machineLearning": {
+                        "clip": {"modelName": "ViT-B-16-SigLIP2__webli"},
+                        "facialRecognition": {"modelName": "buffalo_l", "minScore": 0.7, "maxDistance": 0.5},
+                    }
+                }
+            )
+        if path.endswith("/search/metadata"):
+            return json_response(
+                {
+                    "assets": {
+                        "count": 1,
+                        "items": [{"id": "v1", "originalFileName": "clip.mp4", "duration": 12000}],
+                        "nextCursor": None,
+                    }
+                }
+            )
+        if path.endswith("/assets/v1"):
+            return json_response({"id": "v1", "exifInfo": {"description": None}, "tags": []})
+        return json_response({"people": [{"id": "p1", "name": None}], "hasNextPage": False})
+
+    with client(config, handler) as immich:
+        assert immich.model_names() == ("ViT-B-16-SigLIP2__webli", "buffalo_l")
+        assert list(immich.iter_videos()) == [{"id": "v1", "originalFileName": "clip.mp4", "duration": 12000}]
+        assert immich.asset_annotations("v1").description == ""
+        assert immich.people() == [{"id": "p1", "name": None}]
 
 
 def test_throttle_is_thread_safe_across_concurrent_requests(

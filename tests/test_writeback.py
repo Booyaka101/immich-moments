@@ -60,7 +60,7 @@ class FakeImmich:
             for tag_id in body["tagIds"]:
                 self.assigned.setdefault(tag_id, []).extend(body["assetIds"])
             return httpx.Response(200, json={"count": len(body["assetIds"])})
-        if request.method == "PUT" and path.startswith("/api/assets/"):
+        if request.method == "PATCH" and path.startswith("/api/assets/"):
             asset_id = path.rsplit("/", 1)[-1]
             if asset_id in self.trashed_before_write:
                 return httpx.Response(404, json={"message": "Not found"})
