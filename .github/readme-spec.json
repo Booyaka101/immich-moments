@@ -2,20 +2,20 @@
   "title": "immich-moments",
   "repo_slug": "immich-moments",
   "category": "VIDEO SEARCH",
-  "meta_right": "v1.5.0 · PYTHON 3.12+ · AGPL-3.0",
+  "meta_right": "v1.6.0 · PYTHON 3.12+ · AGPL-3.0",
   "tagline": "Scene, face, and speech search for the videos already in your Immich library. No fork, no database access.",
   "schematic": "media",
   "status": "ok",
   "metrics": [
-    ["RELEASE", "v1.5.0 (PyPI + GHCR)"],
-    ["TESTED IMMICH", "v3.2.2 REST API"],
+    ["RELEASE", "v1.6.0 (PyPI + GHCR)"],
+    ["TESTED IMMICH", "v3.2.2 / v4.0.1"],
     ["CPU WHISPER", "28m in 40s (small)"],
     ["INDEX STORE", "SQLite + FTS5 + f32"]
   ],
   "buttons": [
     {"label": "QUICK START", "primary": true},
     {"label": "SEARCH & UI"},
-    {"label": "RELEASE V1.5.0"}
+    {"label": "RELEASE V1.6.0"}
   ],
   "pipeline": [
     {"title": "Discover", "lines": ["REST /api/search", "Original video stream"]},

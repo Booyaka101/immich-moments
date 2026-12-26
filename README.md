@@ -9,14 +9,14 @@
   &nbsp;
   <a href="#search-and-ui"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg"><img alt="Search and UI" src=".github/assets/btn-2-dark.svg" height="34"></picture></a>
   &nbsp;
-  <a href="https://github.com/Booyaka101/immich-moments/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg"><img alt="Release v1.5.0" src=".github/assets/btn-3-dark.svg" height="34"></picture></a>
+  <a href="https://github.com/Booyaka101/immich-moments/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg"><img alt="Release v1.6.0" src=".github/assets/btn-3-dark.svg" height="34"></picture></a>
 </p>
 
 <p align="center">
   <a href="https://github.com/Booyaka101/immich-moments/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Booyaka101/immich-moments/ci.yml?branch=main&style=flat-square&label=ci&labelColor=181816&color=1f6f4a"></a>
   <a href="https://pypi.org/project/immich-moments/"><img alt="PyPI" src="https://img.shields.io/pypi/v/immich-moments?style=flat-square&label=pypi&labelColor=181816&color=c24d2c"></a>
   <img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-5c5a54?style=flat-square&labelColor=181816">
-  <img alt="Immich tested v3.2.2" src="https://img.shields.io/badge/immich-v3.2.2-1f6f4a?style=flat-square&labelColor=181816">
+  <img alt="Immich tested v3.2.2 / v4.0.1" src="https://img.shields.io/badge/immich-v3.2.2_%7C_v4.0.1-1f6f4a?style=flat-square&labelColor=181816">
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-5c5a54?style=flat-square&labelColor=181816"></a>
 </p>
 
@@ -53,7 +53,7 @@ One frame per video. A fourteen minute birthday tape is one thumbnail, so the mo
 
 ### Requirements
 
-- An Immich server (v3.2+ and v4.x compatible; live-tested against v3.2.2, v4.0.1 API contract verified) and an API key
+- An Immich server (v3.2+ and v4.x compatible; live-tested against v3.2.2 and v4.0.1) and an API key
 - Immich's machine-learning container reachable on its own port, usually 3003
 - `ffmpeg` and `ffprobe` on `PATH`
 - Python 3.12 or newer
@@ -77,7 +77,7 @@ Or next to an existing Immich stack, with [docker-compose.example.yml](docker-co
 ```yaml
 services:
   immich-moments:
-    image: ghcr.io/booyaka101/immich-moments:1.5.0
+    image: ghcr.io/booyaka101/immich-moments:1.6.0
     environment:
       IMMICH_URL: http://immich-server:2283
       IMMICH_PUBLIC_URL: http://localhost:2283   # where your browser reaches Immich

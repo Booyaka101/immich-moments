@@ -4,6 +4,41 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.6.0 - 2026-12-26
+
+### Added
+
+- Immich v4 API compatibility and live verification against Immich `v4.0.1` (`ViT-B-16-SigLIP2__webli`
+  with ML revision `v2`, `doctor`, `index`, `search --album`, `write-back` dry-run/real/idempotent,
+  structured `description.like` search, trashed-video exclusion, `--prune --dry-run`, scoped
+  `systemConfig.read` fallback, `403` permission errors, and range-seek playback proxy).
+- `ImmichClient.server_features()` (`GET /api/server/features`) and `immich-moments doctor` warnings
+  when falling back to deprecated `/api/system-config` or flat `/api/search/metadata`, or when
+  `smartSearch` / `facialRecognition` are disabled on the server.
+
+### Changed
+
+- `ImmichClient.iter_videos()` now sends structured `filter` + keyset `cursor`/`nextCursor`
+  requests first, falling back to legacy flat `page`/`nextPage` only on a page-1 HTTP 400.
+- `ImmichClient.system_config()` now reads `GET /api/admin/config` first, falling back to
+  deprecated `GET /api/system-config` on `403`/`404` (preserving the original `403` if
+  `/system-config` is gone and explaining `adminConfig.read` / `systemConfig.read` if both forbid).
+  `model_names()` and `face_thresholds()` accept an optional fetched config dict to avoid duplicate
+  calls.
+- `ImmichClient.update_asset()` now sends `PATCH /api/assets/{id}` (canonical in v4), falling back
+  to deprecated `PUT` only on `405` or a `404` whose message contains `"Cannot PATCH"`.
+- README documents Immich API key permissions, v4 ML defaults, `POST /api/search/metadata`, and
+  structured `curl` filter syntax.
+
+### Fixed
+
+- Structured `POST /api/search/metadata` requests now include explicit `trashedAt: { eq: null }`
+  and `visibility: { ne: "locked" }` filters; Immich `v4.0.1`'s `searchAssetBuilder` does not apply
+  those guards implicitly, so omitting them could return trashed or locked videos during discovery,
+  pruning, and album sync.
+- HTTP `403` responses now report missing API key permissions instead of claiming the key was
+  revoked (`401`).
+
 ## 1.5.0 - 2026-12-16
 
 ### Added
