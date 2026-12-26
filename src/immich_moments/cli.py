@@ -170,11 +170,27 @@ def doctor(
                 "address you use, e.g. http://localhost:2283.",
             )
 
-        clip_model, face_model = immich.model_names()
+        server_config = immich.system_config()
+        if immich.config_endpoint == "/system-config":
+            table.add_row(
+                "[yellow]--[/]",
+                "Config API",
+                "using deprecated /api/system-config; grant adminConfig.read "
+                "(or upgrade Immich to v3.2+) before Immich v5 removes it",
+            )
+        clip_model, face_model = immich.model_names(server_config)
         table.add_row("[green]OK[/]", "CLIP model", clip_model)
         table.add_row("[green]OK[/]", "Face model", face_model)
-        min_score, max_distance = immich.face_thresholds()
+        min_score, max_distance = immich.face_thresholds(server_config)
         table.add_row("", "Face thresholds", f"minScore {min_score:g}, maxDistance {max_distance:g}")
+        features = immich.server_features()
+        disabled = [name for name in ("smartSearch", "facialRecognition") if features.get(name) is False]
+        if disabled:
+            table.add_row(
+                "[yellow]--[/]",
+                "Server features",
+                f"{', '.join(disabled)} disabled on Immich; check server settings",
+            )
 
         videos = 0
         first_video: dict | None = None
@@ -183,6 +199,13 @@ def doctor(
             if first_video is None:
                 first_video = asset
         table.add_row("[green]OK[/]", "Videos visible", str(videos))
+        if immich.search_shape == "flat":
+            table.add_row(
+                "[yellow]--[/]",
+                "Search API",
+                "using deprecated flat /api/search/metadata pagination; "
+                "upgrade Immich to v3.2+ for keyset cursor pagination",
+            )
 
         people = [p for p in immich.people() if (p.get("name") or "").strip()]
         table.add_row("[green]OK[/]", "Named people", str(len(people)))

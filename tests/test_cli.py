@@ -855,3 +855,112 @@ def test_export_cli_writes_vtt_and_srt_without_mangling_brackets(
     missing_asset, _ = run("export", "nope", monkeypatch=monkeypatch)
     assert missing_asset == ConfigError.exit_code
     assert "not in the index" in capsys.readouterr().err
+
+
+def test_doctor_warns_on_deprecated_api_fallbacks_and_disabled_features(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("IMMICH_URL", "http://localhost:2283")
+    monkeypatch.setenv("IMMICH_API_KEY", "key")
+    monkeypatch.setattr("immich_moments.cli.ffprobe_path", lambda: "/usr/bin/ffprobe")
+    monkeypatch.setattr("immich_moments.cli.ffmpeg_path", lambda: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("immich_moments.cli.has_zscale", lambda: True)
+    monkeypatch.setattr(
+        "immich_moments.cli._probe_image", lambda _immich, _people, _video: (b"jpeg", "thumb", False)
+    )
+
+    def make_fake_immich(*, endpoint: str, shape: str, features: dict):
+        class FakeImmich:
+            def __init__(self, _config: Config) -> None:
+                self.config_endpoint = endpoint
+                self.search_shape = shape
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc) -> None:
+                pass
+
+            def server_version(self) -> str:
+                return "v4.0.1"
+
+            def system_config(self) -> dict:
+                return {
+                    "machineLearning": {
+                        "clip": {"modelName": "ViT-B-16-SigLIP2__webli"},
+                        "facialRecognition": {"modelName": "buffalo_l", "minScore": 0.7, "maxDistance": 0.5},
+                    }
+                }
+
+            def model_names(self, data=None) -> tuple[str, str]:
+                return "ViT-B-16-SigLIP2__webli", "buffalo_l"
+
+            def face_thresholds(self, data=None) -> tuple[float, float]:
+                return 0.7, 0.5
+
+            def server_features(self) -> dict:
+                return features
+
+            def iter_videos(self):
+                return iter([{"id": "v1", "originalFileName": "clip.mp4"}])
+
+            def people(self):
+                return []
+
+        return FakeImmich
+
+    class FakeML:
+        def __init__(self, _config: Config, _clip: str, _face: str) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            pass
+
+        def ping(self) -> bool:
+            return True
+
+        def embed_text(self, _text: str) -> np.ndarray:
+            return unit(1)
+
+        def embed_image(self, _jpeg: bytes) -> np.ndarray:
+            return unit(1)
+
+        def detect_faces(self, _jpeg: bytes) -> list:
+            return []
+
+    monkeypatch.setattr("immich_moments.cli.MLClient", FakeML)
+
+    monkeypatch.setattr(
+        "immich_moments.cli.ImmichClient",
+        make_fake_immich(
+            endpoint="/system-config",
+            shape="flat",
+            features={"smartSearch": True, "facialRecognition": False},
+        ),
+    )
+    warned = runner.invoke(app, ["doctor"])
+    assert warned.exit_code == 0, warned.output
+    text = " ".join(warned.output.split())
+    assert "/api/system-config" in text
+    assert "adminConfig.read" in text
+    assert "facialRecognition disabled" in text
+    assert "deprecated flat /api/search/metadata" in text
+
+    monkeypatch.setattr(
+        "immich_moments.cli.ImmichClient",
+        make_fake_immich(
+            endpoint="/admin/config",
+            shape="structured",
+            features={"smartSearch": True, "facialRecognition": True},
+        ),
+    )
+    clean = runner.invoke(app, ["doctor"])
+    assert clean.exit_code == 0, clean.output
+    clean_text = " ".join(clean.output.split())
+    assert "Config API" not in clean_text
+    assert "Server features" not in clean_text
+    assert "Search API" not in clean_text
+    assert "ViT-B-16-SigLIP2__webli" in clean_text

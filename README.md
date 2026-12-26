@@ -9,14 +9,14 @@
   &nbsp;
   <a href="#search-and-ui"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg"><img alt="Search and UI" src=".github/assets/btn-2-dark.svg" height="34"></picture></a>
   &nbsp;
-  <a href="https://github.com/Booyaka101/immich-moments/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg"><img alt="Release v1.5.0" src=".github/assets/btn-3-dark.svg" height="34"></picture></a>
+  <a href="https://github.com/Booyaka101/immich-moments/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg"><img alt="Release v1.6.0" src=".github/assets/btn-3-dark.svg" height="34"></picture></a>
 </p>
 
 <p align="center">
   <a href="https://github.com/Booyaka101/immich-moments/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Booyaka101/immich-moments/ci.yml?branch=main&style=flat-square&label=ci&labelColor=181816&color=1f6f4a"></a>
   <a href="https://pypi.org/project/immich-moments/"><img alt="PyPI" src="https://img.shields.io/pypi/v/immich-moments?style=flat-square&label=pypi&labelColor=181816&color=c24d2c"></a>
   <img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-5c5a54?style=flat-square&labelColor=181816">
-  <img alt="Immich tested v3.2.2" src="https://img.shields.io/badge/immich-v3.2.2-1f6f4a?style=flat-square&labelColor=181816">
+  <img alt="Immich tested v3.2.2 / v4.0.1" src="https://img.shields.io/badge/immich-v3.2.2_%7C_v4.0.1-1f6f4a?style=flat-square&labelColor=181816">
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-5c5a54?style=flat-square&labelColor=181816"></a>
 </p>
 
@@ -53,7 +53,7 @@ One frame per video. A fourteen minute birthday tape is one thumbnail, so the mo
 
 ### Requirements
 
-- An Immich server (tested against v3.2.2) and an API key
+- An Immich server (v3.2+ and v4.x compatible; live-tested against v3.2.2 and v4.0.1) and an API key
 - Immich's machine-learning container reachable on its own port, usually 3003
 - `ffmpeg` and `ffprobe` on `PATH`
 - Python 3.12 or newer
@@ -77,7 +77,7 @@ Or next to an existing Immich stack, with [docker-compose.example.yml](docker-co
 ```yaml
 services:
   immich-moments:
-    image: ghcr.io/booyaka101/immich-moments:1.5.0
+    image: ghcr.io/booyaka101/immich-moments:1.6.0
     environment:
       IMMICH_URL: http://immich-server:2283
       IMMICH_PUBLIC_URL: http://localhost:2283   # where your browser reaches Immich
@@ -97,7 +97,7 @@ docker compose -f docker-compose.yml -f docker-compose.example.yml up -d immich-
 
 ### Point it at your server
 
-Make the key in Immich under Account Settings, API Keys:
+Make the key in Immich under Account Settings, API Keys. Use an admin account with `adminConfig.read` (falling back to `systemConfig.read` on older servers), `asset.read`, `asset.view`, `asset.download`, `person.read`, and `album.read`. Add `asset.update`, `tag.create`, and `tag.asset` if you plan to use `--write-back`.
 
 ```bash
 export IMMICH_URL=http://localhost:2283
@@ -178,9 +178,9 @@ Every result says which side of the blend found it, picture or speech, with the 
   <img alt="immich-moments architecture pipeline" src=".github/assets/pipeline-dark.svg" width="100%">
 </picture>
 
-1. `GET /api/search/metadata` lists your videos, `GET /api/assets/:id/original` fetches one.
+1. `POST /api/search/metadata` lists your non-trashed, non-locked videos using structured filters and keyset cursor pagination (falling back to the legacy flat shape on older servers). `GET /api/assets/:id/original` fetches each video.
 2. PySceneDetect cuts it into scenes. Long takes are split, very short cuts merged, and a clip shorter than one scene becomes a single scene spanning the file.
-3. The mid frame of each scene goes to your Immich ML container's `/predict`, which returns a CLIP vector from whatever model your server is configured with. The model name is read from `/api/system-config`, never assumed.
+3. The mid frame of each scene goes to your Immich ML container's `/predict`, which returns a CLIP vector from whatever model your server is configured with. The model name is read from `/api/admin/config` (falling back to `/api/system-config` on older servers or legacy scoped keys), never assumed.
 4. The same frame goes through face detection, and each face is matched against reference embeddings derived from the thumbnails of the people you have named in Immich.
 5. The audio track goes to faster-whisper, on the GPU when there is one.
 6. Vectors land in a plain float32 matrix beside a SQLite database, transcripts in FTS5. No vector database, nothing to run.
@@ -285,7 +285,7 @@ Run only one indexer per data directory. Stop the web server before `--reindex`,
 
 For faster visual passes on a single machine, `--workers N` (`index_workers`) downloads, probes, detects scenes, embeds frames, and extracts audio across `N` threads while serializing SQLite and vector writes. To split a backlog across runs or workers, `--shard INDEX/TOTAL` (`shard`, e.g. `0/4`) selects a deterministic CRC32 slice of pending assets, and `--skip-discover` skips the initial Immich discovery and album refresh against an already-populated queue. Neither `--shard` nor `--skip-discover` can be combined with `--prune` or `--reindex`. On Linux with VAAPI, `scene_hwaccel` (`auto` or `vaapi`) decodes and downscales frames to NV12 on `vaapi_device` up to `scene_detect_width` (never upscaling) before PySceneDetect runs, falling back to CPU OpenCV on error or truncated output.
 
-The model is whichever one your Immich is configured with, under Administration, Settings, Machine Learning. A bigger one than Immich's `ViT-B-32__openai` default is worth considering if you index once and search often. On the library above, `ViT-L-16-SigLIP-384__webli` turned "food on a table" from three shots of a glass on a table into the three shots of people eating, at 1.35s a frame instead of 0.045s on the same CPU container. Changing it means a `--reindex` here and a re-run of Immich's own Smart Search job, since neither set of vectors is comparable with the last model's.
+The model is whichever one your Immich is configured with, under Administration, Settings, Machine Learning (fresh Immich v4 installs default to `ViT-B-16-SigLIP2__webli` with ML model revision `v2`; upgraded installs keep their existing model). A bigger model than `ViT-B-32__openai` is worth considering if you index once and search often. On the library above, `ViT-L-16-SigLIP-384__webli` turned "food on a table" from three shots of a glass on a table into the three shots of people eating, at 1.35s a frame instead of 0.045s on the same CPU container. Changing it means a `--reindex` here and a re-run of Immich's own Smart Search job, since neither set of vectors is comparable with the last model's.
 
 #### If I delete a video in Immich, does it disappear from Moments search?
 
@@ -668,7 +668,7 @@ Then Immich's own search finds the words:
 
 ```bash
 $ curl -s -X POST -H "x-api-key: $IMMICH_API_KEY" -H "content-type: application/json" \
-    -d '{"description":"something behind the wall","type":"VIDEO"}' \
+    -d '{"filter":{"type":{"eq":"VIDEO"},"description":{"like":"something behind the wall"},"trashedAt":{"eq":null}}}' \
     http://localhost:2283/api/search/metadata
 1 result: mothersday-ep08.mp4
 ```

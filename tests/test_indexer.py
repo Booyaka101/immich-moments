@@ -90,7 +90,7 @@ def immich_transport(
             return httpx.Response(200, content=PORTRAIT, headers={"content-type": "image/jpeg"})
         if path.endswith("/search/metadata"):
             body = json.loads(request.content)
-            wanted = body.get("albumIds") or []
+            wanted = ((body.get("filter") or {}).get("albumIds") or {}).get("any") or []
             items = [
                 {
                     "id": ASSET_ID,
@@ -104,9 +104,9 @@ def immich_transport(
             if wanted:
                 members = albums[int(wanted[0].removeprefix("al"))][1]
                 items = [item for item in items if item["id"] in members]
-            if int(body.get("page", 1)) > 1 or not items:
-                return httpx.Response(200, json={"assets": {"items": [], "nextPage": None}})
-            return httpx.Response(200, json={"assets": {"items": items, "nextPage": 2}})
+            if body.get("cursor") or not items:
+                return httpx.Response(200, json={"assets": {"items": [], "nextCursor": None}})
+            return httpx.Response(200, json={"assets": {"items": items, "nextCursor": "c2"}})
         if path.endswith("/people"):
             return httpx.Response(200, json={"people": list(people), "hasNextPage": False})
         if path.endswith("/original"):
@@ -549,15 +549,15 @@ def test_prune_refuses_a_partial_walk(config: Config, store: Store) -> None:
 
 @pytest.mark.parametrize(
     "bad_page",
-    [{}, {"assets": {}}, {"assets": {"items": [{"id": ""}]}}, {"assets": {"items": [], "nextPage": 2}}],
+    [{}, {"assets": {}}, {"assets": {"items": [{"id": ""}]}}, {"assets": {"items": [], "nextCursor": "c2"}}],
 )
 def test_prune_keeps_the_index_if_a_later_catalogue_page_is_invalid(config, store, bad_page) -> None:
     store.upsert_asset("stale", original_file_name="stale.mp4", file_created_at=None, updated_at=None)
     store.set_state("last_discovery", "before")
-    pages = iter([{"assets": {"items": [{"id": "keep"}], "nextPage": 2}}, bad_page])
+    pages = iter([{"assets": {"items": [{"id": "keep"}], "nextCursor": "c2"}}, bad_page])
     transport = httpx.MockTransport(lambda _: httpx.Response(200, json=next(pages)))
     with ImmichClient(config, transport=transport) as immich:
-        with pytest.raises(ImmichError, match=r"invalid asset page|invalid nextPage"):
+        with pytest.raises(ImmichError, match=r"invalid asset page|invalid or repeated nextCursor"):
             Indexer(config, store, immich, ml=None).discover(None, prune=True)
     assert store.asset("stale") is not None
     assert store.get_state("last_discovery") == "before"
@@ -851,8 +851,8 @@ def test_run_index_skips_asset_after_max_failures_until_retry_failed(
                 return httpx.Response(200, json=[])
             if path.endswith("/search/metadata"):
                 body = json.loads(request.content)
-                if int(body.get("page", 1)) > 1:
-                    return httpx.Response(200, json={"assets": {"items": [], "nextPage": None}})
+                if body.get("cursor"):
+                    return httpx.Response(200, json={"assets": {"items": [], "nextCursor": None}})
                 return httpx.Response(
                     200,
                     json={
@@ -867,7 +867,7 @@ def test_run_index_skips_asset_after_max_failures_until_retry_failed(
                                     "updatedAt": "2026-06-01T12:00:00.000Z",
                                 }
                             ],
-                            "nextPage": 2,
+                            "nextCursor": "c2",
                         }
                     },
                 )
