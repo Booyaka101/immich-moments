@@ -120,11 +120,17 @@ class ImmichClient:
                 url=url,
             )
         detail = _detail(response)
-        if response.status_code in (401, 403):
+        if response.status_code == 401:
             raise ImmichError(
-                f"Immich rejected the API key ({response.status_code}). Check IMMICH_API_KEY and that "
-                "it has not been revoked.",
-                status=response.status_code,
+                "Immich rejected the API key (401). Check IMMICH_API_KEY and that it has not been revoked.",
+                status=401,
+                url=url,
+            )
+        if response.status_code == 403:
+            raise ImmichError(
+                f"Immich denied {method} {url} (403). "
+                f"Check that IMMICH_API_KEY has the required permissions: {detail}",
+                status=403,
                 url=url,
             )
         raise ImmichError(
@@ -183,7 +189,7 @@ class ImmichClient:
                     raise primary_error from fallback_exc
                 if fallback_exc.status == 403:
                     raise ImmichError(
-                        "Immich rejected the API key (403) reading server config. Use an admin API key "
+                        "Immich denied server config access (403). Use an admin API key "
                         "with adminConfig.read (or systemConfig.read on older servers).",
                         status=403,
                         url=fallback_exc.url,

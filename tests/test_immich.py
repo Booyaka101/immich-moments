@@ -266,6 +266,14 @@ def test_a_rejected_key_says_so_in_english(config: Config) -> None:
     assert caught.value.status == 401
 
 
+def test_a_forbidden_endpoint_blames_permissions_not_revocation(config: Config) -> None:
+    with client(config, lambda _r: json_response({"message": "Missing asset.view"}, status=403)) as immich:
+        with pytest.raises(ImmichError, match=r"permissions.*Missing asset\.view") as caught:
+            immich.asset_thumbnail("a1")
+    assert caught.value.status == 403
+    assert "revoked" not in str(caught.value)
+
+
 def test_other_errors_carry_the_server_detail(config: Config) -> None:
     with client(config, lambda _r: json_response({"message": ["bad", "worse"]}, status=422)) as immich:
         with pytest.raises(ImmichError, match="returned 422: bad; worse"):
