@@ -1,17 +1,17 @@
 # PROGRESS
 
-Status: v1.3.1 published. The 1.3.2 release includes the prune preview and hardening from PR #23.
+Status: v1.7.0. See [CHANGELOG.md](CHANGELOG.md) for current release history (v1.4.0 through v1.7.0 added VAAPI scene decode, concurrent indexing and sharding, Video Theater, subtitles export, vector compaction, retry caps, Immich v4 API compatibility, offline `status`, silent legacy search fallback, `face_model` tracking, and aligned retryable/exhausted health counts). Historical notes below from the v1.0 through v1.3.1 passes are kept for reference.
 
 ## What exists
 
-A Python 3.12 package, `immich-moments`, with five commands (`doctor`, `index`, `search`,
-`relabel`, `serve`) and a single-page web UI. It talks to Immich over the public REST API and to Immich's
+A Python 3.12 package, `immich-moments`, with eight commands (`doctor`, `index`, `status`, `search`,
+`relabel`, `compact`, `export`, `serve`) and a single-page web UI. It talks to Immich over the public REST API and to Immich's
 own machine-learning container. It does not fork Immich, touch its database, re-encode video,
 or call any cloud service.
 
-Layout matches the brief: `cli.py`, `immich.py`, `ml.py`, `scenes.py`, `faces.py`,
-`transcribe.py`, `store.py`, `search.py`, `writeback.py`, `web/`, `tests/`, plus `config.py`,
-`errors.py`, `indexer.py`, `labels.py` and `media.py` that fell out of the work.
+Layout: `cli.py`, `immich.py`, `ml.py`, `scenes.py`, `faces.py`, `transcribe.py`, `store.py`,
+`search.py`, `writeback.py`, `subtitles.py`, `benchmark.py`, `web/`, `tests/`, plus `config.py`,
+`errors.py`, `indexer.py`, `labels.py` and `media.py`.
 
 ## Verified against a live stack
 

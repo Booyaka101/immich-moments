@@ -102,12 +102,22 @@ def rematch_faces(store: Store, people: PeopleIndex, *, max_distance: float) -> 
     """
     changed = store.rename_people()
     rows = store.faces_with_embeddings()
+    if not rows:
+        return changed
+    if not len(people):
+        # Clear names directly without stacking embeddings that may have mixed dimensions.
+        updates = [
+            (None, None, None, row["id"])
+            for row in rows
+            if row["person_id"] is not None or row["person_name"] is not None
+        ]
+        store.set_face_matches(updates)
+        return changed + len(updates)
     decoded = [np.frombuffer(row["embedding"], dtype=np.float32) for row in rows]
     # Faces embedded by a different face model than the references cannot be compared with
     # them; they keep whatever name they have until a reindex.
-    if len(people):
-        keep = [i for i, vector in enumerate(decoded) if vector.shape[0] == people.matrix.shape[1]]
-        rows, decoded = [rows[i] for i in keep], [decoded[i] for i in keep]
+    keep = [i for i, vector in enumerate(decoded) if vector.shape[0] == people.matrix.shape[1]]
+    rows, decoded = [rows[i] for i in keep], [decoded[i] for i in keep]
     if not rows:
         return changed
     hits = people.match_many(np.stack(decoded), max_distance)

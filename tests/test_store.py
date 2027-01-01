@@ -163,6 +163,17 @@ def test_a_model_change_refuses_to_mix_spaces(store: Store) -> None:
     assert store.get_state("clip_model") == "ViT-B-32__openai"
 
 
+def test_check_model_tracks_face_model_and_preserves_it_on_mismatch(store: Store) -> None:
+    assert store.check_model("ViT-B-32__openai", 512, reindex=False, face_model="buffalo_l") is None
+    assert store.get_state("face_model") == "buffalo_l"
+
+    assert store.check_model("ViT-B-32__openai", 512, reindex=False, face_model="antelopev2") == "buffalo_l"
+    assert store.get_state("face_model") == "buffalo_l"
+
+    assert store.check_model("ViT-B-32__openai", 512, reindex=True, face_model="antelopev2") == "buffalo_l"
+    assert store.get_state("face_model") == "antelopev2"
+
+
 def test_searching_against_another_model_is_refused(store: Store) -> None:
     """`search` and `serve` embed the query with whatever the server says today."""
     store.check_model("ViT-B-32__openai", 512, reindex=False)
@@ -633,6 +644,8 @@ def test_compact_vectors_reclaims_pruned_rows_without_memmap_and_keeps_live_data
     preview = store.compact_vectors(dry_run=True)
     assert preview == CompactResult(live_rows=4, file_rows=6, reclaimed_rows=2, bytes_saved=2 * 8 * 4)
     assert vectors.rows == 6
+    with Store(config, read_only=True) as reader:
+        assert reader.compact_vectors(dry_run=True) == preview
 
     result = store.compact_vectors()
     assert result == CompactResult(live_rows=4, file_rows=6, reclaimed_rows=2, bytes_saved=2 * 8 * 4)
@@ -734,6 +747,14 @@ def test_counts_overview_and_asset_detail_capture_library_and_health(store: Stor
         )
         store.set_asset_status(aid, "failed", f"err {idx}")
     store.upsert_asset(
+        "exhausted",
+        original_file_name="exhausted.mp4",
+        file_created_at="2026-05-30T00:00:00Z",
+        updated_at="2026-06-01T00:00:00Z",
+    )
+    for attempt in range(config.max_failures):
+        store.set_asset_status("exhausted", "failed", f"fatal {attempt + 1}")
+    store.upsert_asset(
         "gone",
         original_file_name="gone.mp4",
         file_created_at="2026-05-29T00:00:00Z",
@@ -742,9 +763,11 @@ def test_counts_overview_and_asset_detail_capture_library_and_health(store: Stor
     store.set_asset_status("gone", "unavailable", "404")
 
     counts = store.counts()
-    assert counts["pending_visual"] == 1
-    assert counts["pending_audio"] == 1
-    assert counts["failed"] == 25
+    assert counts["pending_visual"] == len(store.assets_needing("visual")) == 26
+    assert counts["pending_audio"] == len(store.assets_needing("audio")) == 26
+    assert counts["failed"] == 26
+    assert counts["retryable_failed"] == 25
+    assert counts["exhausted_failed"] == 1
     assert counts["unavailable"] == 1
 
     overview = store.overview(limit=5, recent_limit=4)
@@ -761,7 +784,15 @@ def test_counts_overview_and_asset_detail_capture_library_and_health(store: Stor
     assert recent["duration"] == "02:00"
     assert recent["first_scene_id"] == store.scenes_for("v1")[0]["id"]
     assert len(overview["health"]["problems"]) == 20
-    assert overview["health"]["failed"] == 25
+    assert overview["health"]["failed"] == 26
+    assert overview["health"]["retryable_failed"] == 25
+    assert overview["health"]["exhausted_failed"] == 1
+
+    config.max_failures = 0
+    uncapped = store.counts()
+    assert uncapped["pending_visual"] == len(store.assets_needing("visual")) == 27
+    assert uncapped["retryable_failed"] == 26
+    assert uncapped["exhausted_failed"] == 0
 
     assert store.asset_detail("missing") is None
     assert store.asset_detail("gone") is None

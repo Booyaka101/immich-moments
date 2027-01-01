@@ -963,4 +963,172 @@ def test_doctor_warns_on_deprecated_api_fallbacks_and_disabled_features(
     assert "Config API" not in clean_text
     assert "Server features" not in clean_text
     assert "Search API" not in clean_text
+    assert "Face index" not in clean_text
     assert "ViT-B-16-SigLIP2__webli" in clean_text
+
+
+def test_status_cli_offline_missing_and_populated_json_and_text(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("status must not contact Immich or ML")
+
+    monkeypatch.setattr(cli_module, "_clients", unexpected)
+
+    missing_text = runner.invoke(app, ["status"])
+    assert missing_text.exit_code == 0
+    assert "No local index at" in missing_text.output
+    assert not (tmp_path / "data").exists()
+
+    missing_json = runner.invoke(app, ["status", "--json"])
+    assert missing_json.exit_code == 0
+    assert json.loads(missing_json.output)["exists"] is False
+    assert not (tmp_path / "data").exists()
+
+    config = Config(data_dir=tmp_path / "data", max_failures=2)
+    monkeypatch.setenv("IMMICH_MOMENTS_MAX_FAILURES", "2")
+    config.ensure_dirs()
+    with Store(config) as store:
+        store.check_model("ViT-B-16-SigLIP2__webli", 8, reindex=False, face_model="buffalo_l")
+        vectors = store.vectors()
+        for aid, seed in (("gone", 1), ("keep", 2)):
+            store.upsert_asset(
+                aid,
+                original_file_name=f"{aid}.mp4",
+                file_created_at="2026-06-01T00:00:00Z",
+                updated_at="2026-06-01T00:00:00Z",
+            )
+            store.replace_scenes(
+                aid,
+                [SceneRecord(0, 0.0, 5.0, vector=unit(seed))],
+                vectors,
+                indexed_at="2026-06-01T00:00:00Z",
+            )
+        store.prune_assets(["keep"])
+        store.upsert_asset("retry", original_file_name="retry.mp4", file_created_at=None, updated_at=None)
+        store.set_asset_status("retry", "failed", "transient")
+        store.upsert_asset("exhausted", original_file_name="[bad].mp4", file_created_at=None, updated_at=None)
+        store.set_asset_status("exhausted", "failed", "bad 1")
+        store.set_asset_status("exhausted", "failed", "bad 2")
+        for idx in range(10):
+            aid = f"unavail_{idx:02d}"
+            store.upsert_asset(aid, original_file_name=f"{aid}.mp4", file_created_at=None, updated_at=None)
+            store.set_asset_status(aid, "unavailable", "404")
+
+    as_json = runner.invoke(app, ["status", "--json"])
+    assert as_json.exit_code == 0, as_json.output
+    data = json.loads(as_json.output)
+    assert data["exists"] is True
+    assert data["clip_model"] == "ViT-B-16-SigLIP2__webli"
+    assert data["vector_dim"] == 8
+    assert data["face_model"] == "buffalo_l"
+    assert data["assets"] == 13
+    assert data["scenes"] == 1
+    assert data["retryable_failed"] == 1
+    assert data["exhausted_failed"] == 1
+    assert data["failed"] == 2
+    assert data["unavailable"] == 10
+    assert data["pending_visual"] == 1
+    assert data["reclaimable_rows"] == 1
+    assert data["reclaimable_bytes"] == 32
+    assert len(data["problems"]) == 10
+
+    as_text = runner.invoke(app, ["status"])
+    assert as_text.exit_code == 0, as_text.output
+    text = " ".join(as_text.output.split())
+    assert "ViT-B-16-SigLIP2__webli (8-dim)" in text
+    assert "buffalo_l" in text
+    assert "2 total (1 retryable, 1 exhausted)" in text
+    assert "1 dead row(s)" in text
+    assert "[bad].mp4" in text
+
+
+def test_index_and_doctor_warn_when_face_model_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, caplog
+) -> None:
+    config = Config(data_dir=tmp_path / "data")
+    config.ensure_dirs()
+    with Store(config) as store:
+        store.check_model("ViT-B-32__openai", 8, reindex=False, face_model="antelopev2")
+
+    stub_clients(monkeypatch)
+    monkeypatch.setattr(StubClient, "embed_text", lambda _self, _text: unit(1), raising=False)
+    monkeypatch.setattr(cli_module, "run_index", lambda *_args, **_kwargs: IndexReport())
+
+    with caplog.at_level("WARNING", logger="immich_moments.cli"):
+        indexed = runner.invoke(app, ["index"])
+    assert indexed.exit_code == 0, indexed.output
+    assert "antelopev2" in caplog.text and "buffalo_l" in caplog.text
+    with Store(config, read_only=True) as store:
+        assert store.get_state("face_model") == "antelopev2"
+
+    monkeypatch.setattr("immich_moments.cli.ffprobe_path", lambda: "/usr/bin/ffprobe")
+    monkeypatch.setattr("immich_moments.cli.ffmpeg_path", lambda: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("immich_moments.cli.has_zscale", lambda: True)
+    monkeypatch.setattr(
+        "immich_moments.cli._probe_image", lambda _immich, _people, _video: (b"jpeg", "thumb", False)
+    )
+
+    class FakeImmich:
+        def __init__(self, _config: Config) -> None:
+            self.config_endpoint = "/admin/config"
+            self.search_shape = "structured"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            pass
+
+        def server_version(self) -> str:
+            return "v4.0.1"
+
+        def system_config(self) -> dict:
+            return {}
+
+        def model_names(self, data=None) -> tuple[str, str]:
+            return "ViT-B-32__openai", "buffalo_l"
+
+        def face_thresholds(self, data=None) -> tuple[float, float]:
+            return 0.7, 0.5
+
+        def server_features(self) -> dict:
+            return {}
+
+        def iter_videos(self):
+            return iter([])
+
+        def people(self):
+            return []
+
+    class FakeML:
+        def __init__(self, _config: Config, _clip: str, _face: str) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            pass
+
+        def ping(self) -> bool:
+            return True
+
+        def embed_text(self, _text: str) -> np.ndarray:
+            return unit(1)
+
+        def embed_image(self, _jpeg: bytes) -> np.ndarray:
+            return unit(1)
+
+        def detect_faces(self, _jpeg: bytes) -> list:
+            return []
+
+    monkeypatch.setattr("immich_moments.cli.ImmichClient", FakeImmich)
+    monkeypatch.setattr("immich_moments.cli.MLClient", FakeML)
+
+    diagnosed = runner.invoke(app, ["doctor"])
+    assert diagnosed.exit_code == 0, diagnosed.output
+    text = " ".join(diagnosed.output.split())
+    assert "Face index" in text
+    assert "antelopev2" in text
+    assert "buffalo_l" in text

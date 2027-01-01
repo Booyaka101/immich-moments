@@ -272,6 +272,8 @@ def _format_stats(state, counts: dict[str, int]) -> dict:
         "pending_visual": counts["pending_visual"],
         "pending_audio": counts["pending_audio"],
         "failed": counts["failed"],
+        "retryable_failed": counts["retryable_failed"],
+        "exhausted_failed": counts["exhausted_failed"],
         "unavailable": counts["unavailable"],
         "clip_model": state.clip_model,
         "visual_weight": state.config.visual_weight,

@@ -12,7 +12,7 @@
 services:
   immich-moments:
     container_name: immich_moments
-    image: ghcr.io/booyaka101/immich-moments:1.6.0
+    image: ghcr.io/booyaka101/immich-moments:1.7.0
     environment:
       IMMICH_URL: http://immich-server:2283
       # Where your browser reaches Immich. IMMICH_URL above is a service name, which resolves
@@ -20,8 +20,8 @@ services:
       IMMICH_PUBLIC_URL: http://localhost:2283
       IMMICH_API_KEY: ${IMMICH_API_KEY}
       IMMICH_ML_URL: http://immich-machine-learning:3003
-      # Whisper on the CPU is roughly five times slower than real time on a small model.
-      # Use the cuda image and the deploy block below if you have an NVIDIA card.
+      # On a desktop CPU, Whisper small transcribed 28 minutes of audio in 40 seconds (model load included).
+      # Use the -cuda image and the deploy block below if you have an NVIDIA card.
       IMMICH_MOMENTS_WHISPER_MODEL: small
     volumes:
       - immich-moments-data:/data
@@ -34,7 +34,7 @@ services:
     restart: always
 
     # GPU transcription: use the -cuda image tag and uncomment.
-    # image: ghcr.io/booyaka101/immich-moments:1.6.0-cuda
+    # image: ghcr.io/booyaka101/immich-moments:1.7.0-cuda
     # deploy:
     #   resources:
     #     reservations:

@@ -216,6 +216,113 @@ def test_iter_videos_falls_back_to_the_flat_shape(config: Config) -> None:
     assert [b["page"] for b in seen[1:]] == [1, 2]
 
 
+def test_iter_videos_falls_back_on_silent_legacy_shape_and_filters_type(config: Config) -> None:
+    """A server ignoring `filter` returns `nextPage` without `nextCursor` (even on 1 page)."""
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body)
+        if "filter" in body:
+            return json_response(
+                {
+                    "assets": {
+                        "items": [{"id": "photo-1", "type": "IMAGE"}],
+                        "nextPage": 2,
+                    }
+                }
+            )
+        if body["page"] == 1:
+            return json_response(
+                {
+                    "assets": {
+                        "items": [
+                            {"id": "v1", "type": "VIDEO"},
+                            {"id": "photo-ignored", "type": "IMAGE"},
+                            {"id": "v-no-type"},
+                        ],
+                        "nextPage": 2,
+                    }
+                }
+            )
+        return json_response({"assets": {"items": [{"id": "v2", "type": "VIDEO"}], "nextPage": ""}})
+
+    with client(config, handler) as immich:
+        videos = list(immich.iter_videos(updated_after="2026-01-01T00:00:00Z"))
+        assert immich.search_shape == "flat"
+
+    assert [item["id"] for item in videos] == ["v1", "v-no-type", "v2"]
+    assert "filter" in seen[0]
+    assert seen[1]["type"] == "VIDEO"
+    assert seen[1]["updatedAfter"] == "2026-01-01T00:00:00Z"
+    assert [b["page"] for b in seen[1:]] == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "first_page,expected_shape",
+    [
+        ({"items": [{"id": "v1", "type": "VIDEO"}], "nextPage": None}, "flat"),
+        ({"items": [{"id": "v1", "type": "VIDEO"}], "nextPage": 2, "nextCursor": None}, "flat"),
+        ({"items": [{"id": "v1", "type": "VIDEO"}], "nextPage": "2", "nextCursor": ""}, "flat"),
+        ({"items": [{"id": "v1", "type": "VIDEO"}], "nextPage": "", "nextCursor": None}, "structured"),
+        ({"items": [{"id": "v1", "type": "VIDEO"}], "nextPage": 2, "nextCursor": "c2"}, "structured"),
+    ],
+)
+def test_iter_videos_detects_legacy_shape_variants(
+    config: Config, first_page: dict, expected_shape: str
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if "cursor" in body:
+            return json_response({"assets": {"items": [{"id": "v2", "type": "VIDEO"}], "nextCursor": None}})
+        if "filter" in body:
+            return json_response({"assets": first_page})
+        if body["page"] == 1:
+            return json_response(
+                {
+                    "assets": {
+                        "items": [{"id": "v1", "type": "VIDEO"}],
+                        "nextPage": 2 if first_page.get("nextPage") in (2, "2") else None,
+                    }
+                }
+            )
+        return json_response({"assets": {"items": [{"id": "v2", "type": "VIDEO"}], "nextPage": None}})
+
+    with client(config, handler) as immich:
+        videos = list(immich.iter_videos())
+        assert immich.search_shape == expected_shape
+    expected_ids = ["v1", "v2"] if first_page.get("nextPage") in (2, "2") else ["v1"]
+    assert [v["id"] for v in videos] == expected_ids
+
+
+def test_silent_legacy_fallback_prevents_prune_from_deleting_later_pages(config: Config, store) -> None:
+    from immich_moments.indexer import Indexer
+
+    for asset_id in ("page1-vid", "page2-vid"):
+        store.upsert_asset(
+            asset_id, original_file_name=f"{asset_id}.mp4", file_created_at=None, updated_at=None
+        )
+    store.upsert_asset("really-gone", original_file_name="gone.mp4", file_created_at=None, updated_at=None)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if "filter" in body:
+            return json_response({"assets": {"items": [{"id": "page1-vid", "type": "VIDEO"}], "nextPage": 2}})
+        if body["page"] == 1:
+            return json_response({"assets": {"items": [{"id": "page1-vid", "type": "VIDEO"}], "nextPage": 2}})
+        return json_response({"assets": {"items": [{"id": "page2-vid", "type": "VIDEO"}], "nextPage": None}})
+
+    with client(config, handler) as immich:
+        found, gone = Indexer(config, store, immich, ml=None).discover(None, prune=True)
+        assert immich.search_shape == "flat"
+
+    assert found == 2
+    assert gone == ["gone.mp4"]
+    assert store.asset("page1-vid") is not None
+    assert store.asset("page2-vid") is not None
+    assert store.asset("really-gone") is None
+
+
 def test_rate_limit_is_retried_and_honours_retry_after(config: Config, no_backoff_sleep: list[float]) -> None:
     attempts = 0
 
@@ -394,6 +501,10 @@ def test_album_members_are_asked_for_in_whichever_shape_the_server_takes(
         seen.append(body)
         if "filter" in body and not structured_works:
             return json_response({"message": ["property filter should not exist"]}, status=400)
+        if structured_works:
+            return json_response(
+                {"assets": {"items": RECORDED["search_page"]["assets"]["items"], "nextCursor": None}}
+            )
         return json_response(RECORDED["search_page"])
 
     with client(config, handler) as immich:
