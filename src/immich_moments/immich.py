@@ -227,8 +227,9 @@ class ImmichClient:
         """Page through every non-trashed, non-locked video asset.
 
         Immich v3.2+ and v4 use a structured `filter` tree with keyset `cursor` pagination,
-        avoiding offset drift and deprecated flat fields. On a page-1 400 from older servers,
-        fall back to the legacy flat `page`/`nextPage` shape.
+        avoiding offset drift and deprecated flat fields. On a page-1 400 or a silent legacy
+        `nextPage`-without-`nextCursor` response from older servers, discard page 1 and fall
+        back to the legacy flat `page`/`nextPage` shape.
         """
         structured = True
         page, cursor = 1, None
@@ -253,6 +254,11 @@ class ImmichClient:
                 for item in items
             ):
                 raise ImmichError("POST /api/search/metadata returned an invalid asset page")
+            # Legacy servers that silently ignore unknown `filter` keys reply with offset
+            # `nextPage` and no `nextCursor`, even on a single page where `nextPage` is null.
+            if structured and cursor is None and _is_legacy_search_shape(bucket):
+                structured = False
+                continue
             self.search_shape = "structured" if structured else "flat"
             if structured:
                 cursor = bucket.get("nextCursor")
@@ -265,6 +271,8 @@ class ImmichClient:
                 continuation = cursor
             else:
                 next_page = bucket.get("nextPage")
+                if next_page == "":
+                    next_page = None
                 if next_page is not None and (
                     isinstance(next_page, bool)
                     or not isinstance(next_page, (int, str))
@@ -273,7 +281,11 @@ class ImmichClient:
                     raise ImmichError("POST /api/search/metadata returned an invalid nextPage")
                 continuation = next_page
                 page += 1
-            yield from items
+            for item in items:
+                item_type = item.get("type")
+                if item_type is not None and item_type != "VIDEO":
+                    continue
+                yield item
             if continuation is None:
                 return
 
@@ -421,6 +433,12 @@ class ImmichClient:
             return 0
         body = self.put_json("/tags/assets", {"tagIds": tag_ids, "assetIds": asset_ids})
         return int(body.get("count", 0)) if isinstance(body, dict) else 0
+
+
+def _is_legacy_search_shape(bucket: dict[str, Any]) -> bool:
+    return ("nextPage" in bucket and "nextCursor" not in bucket) or (
+        bucket.get("nextPage") not in (None, "") and not bucket.get("nextCursor")
+    )
 
 
 def _search_body(

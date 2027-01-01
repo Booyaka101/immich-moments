@@ -6,7 +6,7 @@ import json
 import os
 import sqlite3
 from collections.abc import Collection, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -301,10 +301,13 @@ class Store:
             dim = int(stored)
         return VectorFile(self.config.vectors_path, dim)
 
-    def check_model(self, clip_model: str, dim: int, *, reindex: bool) -> None:
-        """Refuse to mix vector spaces: a model or dimension change forces a rebuild."""
+    def check_model(
+        self, clip_model: str, dim: int, *, reindex: bool, face_model: str | None = None
+    ) -> str | None:
+        """Refuse to mix CLIP vector spaces and track `face_model`; returns the prior `face_model`."""
         stored_model = self.get_state("clip_model")
         stored_dim = self.get_state("vector_dim")
+        stored_face = self.get_state("face_model")
         changed = (stored_model is not None and stored_model != clip_model) or (
             stored_dim is not None and int(stored_dim) != dim
         )
@@ -318,6 +321,10 @@ class Store:
             self.reset_index()
         self.set_state("clip_model", clip_model)
         self.set_state("vector_dim", str(dim))
+        # Preserve the recorded face model on a mismatch without --reindex so status/doctor keep warning.
+        if face_model is not None and (stored_face is None or reindex or stored_face == face_model):
+            self.set_state("face_model", face_model)
+        return stored_face
 
     def assert_model(self, clip_model: str) -> None:
         """Searching is the other half of check_model: the query and the index share a space."""
@@ -400,8 +407,7 @@ class Store:
     def assets_needing(self, phase: str, *, max_failures: int | None = None) -> list[sqlite3.Row]:
         column = {"visual": "visual_indexed_at", "audio": "audio_indexed_at"}[phase]
         cap = self.config.max_failures if max_failures is None else max_failures
-        cap_clause = " AND failure_count < ?" if cap > 0 else ""
-        params = (cap,) if cap > 0 else ()
+        cap_clause, params = _retry_clause(cap)
         return self.db.execute(
             f"SELECT * FROM assets WHERE {column} IS NULL AND status != 'unavailable'{cap_clause} "  # noqa: S608
             "ORDER BY file_created_at DESC, id",
@@ -428,9 +434,9 @@ class Store:
         return gone
 
     def problem_assets(self, *, limit: int | None = None) -> list[sqlite3.Row]:
-        """Assets whose last run left an error, so `doctor` and `/api/overview` can report them."""
+        """Assets whose last run left an error, so `doctor`, `status`, and `/api/overview` can report them."""
         sql = (
-            "SELECT id AS asset_id, original_file_name, status, error FROM assets "
+            "SELECT id AS asset_id, original_file_name, status, failure_count, error FROM assets "
             "WHERE status IN ('failed', 'unavailable') ORDER BY file_created_at, id"
         )
         if limit is not None:
@@ -450,8 +456,16 @@ class Store:
         return {row["thumb_path"] for row in rows}
 
     def counts(self) -> dict[str, int]:
+        cap = self.config.max_failures
+        cap_clause, cap_params = _retry_clause(cap)
+        if cap > 0:
+            exhausted_sql = "(SELECT COUNT(*) FROM assets WHERE status = 'failed' AND failure_count >= ?)"
+            params: tuple[int, ...] = (*cap_params, *cap_params, *cap_params, cap)
+        else:
+            exhausted_sql = "0"
+            params = ()
         one = self.db.execute(
-            """
+            f"""
             SELECT (SELECT COUNT(*) FROM assets)                                     AS assets,
                    (SELECT COUNT(*) FROM scenes)                                     AS scenes,
                    (SELECT COUNT(*) FROM transcript_segments)                        AS segments,
@@ -460,13 +474,17 @@ class Store:
                    (SELECT COUNT(*) FROM assets WHERE audio_indexed_at IS NOT NULL)  AS audio_done,
                    (SELECT COUNT(*) FROM assets
                     WHERE visual_indexed_at IS NULL
-                      AND status NOT IN ('unavailable', 'failed'))                   AS pending_visual,
+                      AND status != 'unavailable'{cap_clause})                       AS pending_visual,
                    (SELECT COUNT(*) FROM assets
                     WHERE audio_indexed_at IS NULL
-                      AND status NOT IN ('unavailable', 'failed'))                   AS pending_audio,
+                      AND status != 'unavailable'{cap_clause})                       AS pending_audio,
                    (SELECT COUNT(*) FROM assets WHERE status = 'failed')             AS failed,
+                   (SELECT COUNT(*) FROM assets
+                    WHERE status = 'failed'{cap_clause})                             AS retryable_failed,
+                   {exhausted_sql}                                                   AS exhausted_failed,
                    (SELECT COUNT(*) FROM assets WHERE status = 'unavailable')        AS unavailable
-            """
+            """,  # noqa: S608
+            params,
         ).fetchone()
         return dict(one)
 
@@ -500,6 +518,8 @@ class Store:
                 "pending_visual": counts["pending_visual"],
                 "pending_audio": counts["pending_audio"],
                 "failed": counts["failed"],
+                "retryable_failed": counts["retryable_failed"],
+                "exhausted_failed": counts["exhausted_failed"],
                 "unavailable": counts["unavailable"],
                 "problems": [
                     {
@@ -617,7 +637,9 @@ class Store:
 
     def compact_vectors(self, *, dry_run: bool = False) -> CompactResult:
         """Drop dead rows left by `--prune` or re-indexes from `vectors.f32` atomically."""
-        with self.transaction() as db:
+        # Skip BEGIN IMMEDIATE for dry runs so read-only SQLite connections (e.g. `status`) succeed.
+        tx = nullcontext(self.db) if dry_run else self.transaction()
+        with tx as db:
             stored_dim = self.get_state("vector_dim")
             if stored_dim is None or not self.config.vectors_path.exists():
                 return CompactResult(live_rows=0, file_rows=0, reclaimed_rows=0, bytes_saved=0)
@@ -918,6 +940,10 @@ def unique_names(names: Iterable[str | None]) -> list[str]:
         if name and name not in seen:
             seen.append(name)
     return seen
+
+
+def _retry_clause(max_failures: int) -> tuple[str, tuple[int, ...]]:
+    return (" AND failure_count < ?", (max_failures,)) if max_failures > 0 else ("", ())
 
 
 def _blob(vector: np.ndarray | None) -> bytes | None:

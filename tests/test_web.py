@@ -395,6 +395,8 @@ def test_overview_returns_stats_facets_recent_videos_and_health(seeded: Config) 
 
     assert body["stats"]["assets"] == 2
     assert body["stats"]["failed"] == 1
+    assert body["stats"]["retryable_failed"] == 1
+    assert body["stats"]["exhausted_failed"] == 0
     assert body["top_people"] == [{"name": "Anna", "scenes": 1}, {"name": "Tom", "scenes": 1}]
     assert body["top_albums"] == [{"name": "Family 2026", "videos": 1}]
     assert [row["label"] for row in body["top_labels"]] == ["a living room", "blowing out candles"]
@@ -406,6 +408,8 @@ def test_overview_returns_stats_facets_recent_videos_and_health(seeded: Config) 
     assert recent["segments"] == 3
     assert recent["immich_url"] == "http://immich.test/photos/birthday"
     assert body["health"]["failed"] == 1
+    assert body["health"]["retryable_failed"] == 1
+    assert body["health"]["exhausted_failed"] == 0
     assert body["health"]["problems"] == [
         {
             "asset_id": "broken",

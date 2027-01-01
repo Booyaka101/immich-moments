@@ -1,4 +1,4 @@
-"""Command line: doctor, index, search, relabel, serve."""
+"""Command line: doctor, index, status, search, relabel, compact, export, serve."""
 
 from __future__ import annotations
 
@@ -66,6 +66,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 console = Console()
 err = Console(stderr=True)
+log = logging.getLogger(__name__)
 
 ConfigOption = Annotated[
     Path | None, typer.Option("--config", "-c", help="Path to an immich-moments.toml file.")
@@ -246,6 +247,7 @@ def doctor(
 
         with Store(config) as store:
             stored_model = store.get_state("clip_model")
+            stored_face_model = store.get_state("face_model")
             counts = store.counts()
             if stored_model and stored_model != clip_model:
                 ok = False
@@ -261,6 +263,13 @@ def doctor(
                     "Index",
                     f"{counts['assets']} assets, {counts['scenes']} scenes, "
                     f"{counts['segments']} transcript segments at {config.db_path}",
+                )
+            if stored_face_model and stored_face_model != face_model:
+                table.add_row(
+                    "[yellow]--[/]",
+                    "Face index",
+                    f"built with {stored_face_model}, server now says {face_model}. "
+                    "Run `immich-moments index --reindex` to rebuild face embeddings.",
                 )
             problems = store.problem_assets()
             if problems:
@@ -346,7 +355,14 @@ def index(
     immich, ml, clip_model, face_model = _clients(config)
     with immich, ml, Store(config) as store:
         dimension = ml.embed_text("a photo").shape[0]
-        store.check_model(clip_model, dimension, reindex=reindex)
+        previous_face = store.check_model(clip_model, dimension, reindex=reindex, face_model=face_model)
+        if not reindex and previous_face is not None and previous_face != face_model:
+            log.warning(
+                "index faces were built with %r, but the server now reports %r. "
+                "Re-run with --reindex to rebuild face embeddings.",
+                previous_face,
+                face_model,
+            )
 
         console.print(
             f"[dim]clip={clip_model} ({dimension}-dim)  faces={face_model}  data={config.data_dir}[/]"
@@ -666,6 +682,99 @@ def serve(
     # A link, so terminals that support OSC 8 make it clickable and the rest print the same text.
     console.print(f"immich-moments on [link={url}]{url}[/]")
     uvicorn.run(create_app(config), host=config.host, port=config.port, log_level="info")
+
+
+@app.command()
+def status(
+    json_output: Annotated[bool, typer.Option("--json", help="Print index status as JSON.")] = False,
+    config_path: ConfigOption = None,
+    verbose: VerboseOption = False,
+) -> None:
+    """Report local index health and model metadata offline, without contacting Immich or ML."""
+    config = _setup(config_path, verbose, ensure_dirs=False)
+    if not config.db_path.is_file():
+        message = f"No local index at {config.db_path}."
+        if json_output:
+            missing_payload = {"exists": False, "db_path": str(config.db_path), "message": message}
+            sys.stdout.write(json.dumps(missing_payload, indent=2) + "\n")
+            sys.stdout.flush()
+            return
+        console.print(f"{escape(message)} Run `immich-moments index` first.")
+        return
+    try:
+        with Store(config, read_only=True) as store:
+            counts = store.counts()
+            compact = store.compact_vectors(dry_run=True)
+            raw_dim = store.get_state("vector_dim")
+            problems = [
+                {
+                    "asset_id": row["asset_id"],
+                    "file_name": row["original_file_name"],
+                    "status": row["status"],
+                    "failure_count": int(row["failure_count"]),
+                    "error": row["error"],
+                }
+                for row in store.problem_assets(limit=10)
+            ]
+            payload = {
+                "exists": True,
+                "db_path": str(config.db_path),
+                "clip_model": store.get_state("clip_model"),
+                "vector_dim": int(raw_dim) if raw_dim is not None else None,
+                "face_model": store.get_state("face_model"),
+                "last_discovery": store.get_state("last_discovery"),
+                **counts,
+                "max_failures": config.max_failures,
+                "live_rows": compact.live_rows,
+                "file_rows": compact.file_rows,
+                "reclaimable_rows": compact.reclaimed_rows,
+                "reclaimable_bytes": compact.bytes_saved,
+                "problems": problems,
+            }
+    except sqlite3.Error as exc:
+        raise StorageError(f"Could not read the local index at {config.db_path}: {exc}") from exc
+
+    if json_output:
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        sys.stdout.flush()
+        return
+
+    table = Table(show_header=False, box=None, pad_edge=False)
+    table.add_column(no_wrap=True)
+    table.add_column(overflow="fold")
+    table.add_row("Database", escape(payload["db_path"]))
+    clip_label = payload["clip_model"] or "not recorded"
+    if payload["vector_dim"] is not None:
+        clip_label = f"{clip_label} ({payload['vector_dim']}-dim)"
+    table.add_row("CLIP model", escape(clip_label))
+    table.add_row("Face model", escape(payload["face_model"] or "not recorded"))
+    table.add_row(
+        "Indexed",
+        f"{payload['assets']} assets, {payload['scenes']} scenes, "
+        f"{payload['segments']} transcript segments, {payload['people']} people",
+    )
+    table.add_row("Visual", f"{payload['visual_done']} done, {payload['pending_visual']} pending")
+    table.add_row("Audio", f"{payload['audio_done']} done, {payload['pending_audio']} pending")
+    table.add_row(
+        "Failed",
+        f"{payload['failed']} total ({payload['retryable_failed']} retryable, "
+        f"{payload['exhausted_failed']} exhausted)",
+    )
+    table.add_row("Unavailable", str(payload["unavailable"]))
+    reclaimable = (
+        f"{payload['reclaimable_rows']} dead row(s) ({_format_bytes(payload['reclaimable_bytes'])})"
+        if payload["reclaimable_rows"]
+        else "0 dead rows"
+    )
+    table.add_row("Vectors", f"{payload['live_rows']} live / {payload['file_rows']} file, {reclaimable}")
+    if problems:
+        lines = [
+            f"{escape(item['file_name'])} ({item['status']}, failures={item['failure_count']}): "
+            f"{escape(item['error'] or '')}"
+            for item in problems
+        ]
+        table.add_row("Problems", "\n".join(lines))
+    console.print(table)
 
 
 @app.command()

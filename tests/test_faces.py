@@ -303,6 +303,26 @@ def test_a_face_whose_person_left_immich_is_unnamed_again(store: Store, config: 
     assert names_in(store, scene_id) == [None]
 
 
+def test_rematch_with_no_people_and_mixed_dimensions_clears_names_without_crashing(
+    store: Store, config: Config
+) -> None:
+    scene_id = seed_scene(
+        store,
+        config,
+        ("p1", "Anna", ANNA),
+        ("p2", "Tom", unit(2, DIM * 2)),
+        (None, None, unit(3, DIM)),
+    )
+
+    assert rematch_faces(store, load_people_index(store), max_distance=0.5) == 2
+    assert names_in(store, scene_id) == [None, None, None]
+    assert rematch_faces(store, load_people_index(store), max_distance=0.5) == 0
+
+
+def test_rematch_with_no_stored_faces_returns_zero(store: Store) -> None:
+    assert rematch_faces(store, load_people_index(store), max_distance=0.5) == 0
+
+
 def test_a_merge_leaves_one_name_per_scene(store: Store, config: Config) -> None:
     """Tom was merged into Anna in Immich, so both faces now match her; only the closer keeps her."""
     nearly = (ANNA * 0.9 + TOM * 0.1).astype(np.float32)
