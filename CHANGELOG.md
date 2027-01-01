@@ -4,6 +4,42 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.7.0 - 2027-01-01
+
+### Added
+
+- Offline `immich-moments status [--json]` CLI command (referenced by the Web UI health popover).
+  Opens the index read-only with no Immich or ML credentials required, reports database path,
+  `clip_model` (`vector_dim`), `face_model`, indexed asset/scene/segment/people counts,
+  visual/audio done and pending counts, `retryable_failed` vs `exhausted_failed`, `unavailable`,
+  reclaimable dead rows in `vectors.f32`, and up to 10 problem assets.
+- `face_model` tracking in `run_state` via `Store.check_model(..., face_model=...)`. Changing the
+  server's face model without `--reindex` logs a warning during `index` and surfaces a `Face index`
+  warning in `doctor`, while preserving the stored `face_model` until rebuilt.
+- `retryable_failed` and `exhausted_failed` counts in `store.counts()`, `/api/overview` `health`,
+  and `/api/stats`, sharing the `max_failures` predicate with `assets_needing()`.
+
+### Changed
+
+- `Store.compact_vectors(dry_run=True)` now skips `BEGIN IMMEDIATE` so dry-run compaction works on
+  read-only SQLite connections.
+- `PROGRESS.md` and the CPU Whisper comment in `docker-compose.example.yml` now match current
+  commands and measured timings.
+
+### Fixed
+
+- `ImmichClient.iter_videos()` now detects legacy `/api/search/metadata` responses that silently
+  ignore `filter` and return offset `nextPage` without `nextCursor` (including single-page
+  responses with `nextPage: null`), discards the unfiltered page 1, retries page 1 with the flat
+  payload, treats empty-string `nextPage` as end-of-list, and filters `item["type"] == "VIDEO"`
+  client-side when `type` is present. This prevents truncated discovery and accidental pruning on
+  older Immich servers.
+- `rematch_faces()` now short-circuits when no stored faces or no named people exist, clearing
+  assigned `(person_id, person_name)` rows directly instead of crashing with `ValueError` inside
+  `np.stack` on mixed-dimension embeddings.
+- `store.counts()` now includes retryable failed assets in `pending_visual` and `pending_audio`
+  so `/api/overview` and `status` agree with `assets_needing()`.
+
 ## 1.6.0 - 2026-12-26
 
 ### Added

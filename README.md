@@ -9,7 +9,7 @@
   &nbsp;
   <a href="#search-and-ui"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg"><img alt="Search and UI" src=".github/assets/btn-2-dark.svg" height="34"></picture></a>
   &nbsp;
-  <a href="https://github.com/Booyaka101/immich-moments/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg"><img alt="Release v1.6.0" src=".github/assets/btn-3-dark.svg" height="34"></picture></a>
+  <a href="https://github.com/Booyaka101/immich-moments/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg"><img alt="Release v1.7.0" src=".github/assets/btn-3-dark.svg" height="34"></picture></a>
 </p>
 
 <p align="center">
@@ -33,7 +33,7 @@ One frame per video. A fourteen minute birthday tape is one thumbnail, so the mo
 
 `immich-moments` indexes the inside of your videos. It splits each one into scenes, embeds a frame from each scene with the same CLIP model your Immich already runs, matches faces against the people you have already named in Immich, transcribes the audio with Whisper, and puts it all behind one search box. It talks to Immich over the public REST API. No fork, no Postgres access, no re-encoding, and nothing leaves your machine.
 
-- **Install:** `pip install immich-moments` (Python 3.12+, `ffmpeg` + `ffprobe`) or `docker pull ghcr.io/booyaka101/immich-moments:1.6.0`
+- **Install:** `pip install immich-moments` (Python 3.12+, `ffmpeg` + `ffprobe`) or `docker pull ghcr.io/booyaka101/immich-moments:1.7.0`
 - **Compatibility:** Immich `v3.2+` and `v4.x` (live-tested against `v3.2.2` and `v4.0.1`).
 - **API access:** Read-only by default (`--write-back` is opt-in). Use an admin API key scoped to `adminConfig.read` (or `systemConfig.read` on older servers), `asset.read`, `asset.view`, `asset.download`, `person.read`, and `album.read` (plus `asset.update`, `tag.create`, `tag.asset` only for `--write-back`).
 - **Security:** The web UI has no authentication and binds to `127.0.0.1:8099` by default. Put it behind an authenticated reverse proxy before exposing it beyond loopback.
@@ -82,7 +82,7 @@ Or next to an existing Immich stack, with [docker-compose.example.yml](docker-co
 ```yaml
 services:
   immich-moments:
-    image: ghcr.io/booyaka101/immich-moments:1.6.0
+    image: ghcr.io/booyaka101/immich-moments:1.7.0
     environment:
       IMMICH_URL: http://immich-server:2283
       IMMICH_PUBLIC_URL: http://localhost:2283   # where your browser reaches Immich
@@ -183,7 +183,7 @@ Every result says which side of the blend found it, picture or speech, with the 
   <img alt="immich-moments architecture pipeline" src=".github/assets/pipeline-dark.svg" width="100%">
 </picture>
 
-1. `POST /api/search/metadata` lists your non-trashed, non-locked videos using structured filters and keyset cursor pagination (falling back to the legacy flat shape on older servers). `GET /api/assets/:id/original` fetches each video.
+1. `POST /api/search/metadata` lists your non-trashed, non-locked videos using structured filters and keyset cursor pagination (falling back to the legacy flat shape on page-1 HTTP 400 or a silent `nextPage`-without-`nextCursor` response, filtering `type == "VIDEO"` client-side when `type` is present). `GET /api/assets/:id/original` fetches each video.
 2. PySceneDetect cuts it into scenes. Long takes are split, very short cuts merged, and a clip shorter than one scene becomes a single scene spanning the file.
 3. The mid frame of each scene goes to your Immich ML container's `/predict`, which returns a CLIP vector from whatever model your server is configured with. The model name is read from `/api/admin/config` (falling back to `/api/system-config` on older servers or legacy scoped keys), never assumed.
 4. The same frame goes through face detection, and each face is matched against reference embeddings derived from the thumbnails of the people you have named in Immich.
@@ -216,7 +216,7 @@ The indexing timings come from a real run over 16 videos (31 minutes of footage)
 
 ## Reference
 
-<details><summary><strong>CLI commands: doctor, index, prune, compact, export, relabel</strong></summary>
+<details><summary><strong>CLI commands: doctor, index, status, prune, compact, export, relabel</strong></summary>
 
 ### doctor
 
@@ -369,6 +369,15 @@ $ immich-moments search --person "Martin Selby" --limit 3
 ```
 
 Hiding or deleting a person in Immich works the same way in reverse: their name comes off the scenes on the next run.
+
+### status
+
+Inspects the local SQLite index and `vectors.f32` offline in read-only mode, with no Immich URL, API key, or ML container required. Reports database path, `clip_model` (`vector_dim`), `face_model`, indexed counts, visual and audio done/pending counts, retryable vs exhausted failures, unavailable assets, reclaimable dead vector rows, and up to 10 problem assets.
+
+```text
+$ immich-moments status
+$ immich-moments status --json
+```
 
 ### compact
 

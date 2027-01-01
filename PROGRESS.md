@@ -1,6 +1,6 @@
 # PROGRESS
 
-Status: v1.6.0 published. See [CHANGELOG.md](CHANGELOG.md) for current release history (v1.4.0 through v1.6.0 added VAAPI scene decode, concurrent indexing and sharding, Video Theater, subtitles export, vector compaction, retry caps, and Immich v4 API compatibility). Historical notes below from the v1.0 through v1.3.1 passes are kept for reference.
+Status: v1.7.0. See [CHANGELOG.md](CHANGELOG.md) for current release history (v1.4.0 through v1.7.0 added VAAPI scene decode, concurrent indexing and sharding, Video Theater, subtitles export, vector compaction, retry caps, Immich v4 API compatibility, offline `status`, silent legacy search fallback, `face_model` tracking, and aligned retryable/exhausted health counts). Historical notes below from the v1.0 through v1.3.1 passes are kept for reference.
 
 ## What exists
 
