@@ -227,6 +227,7 @@ function createHarness({
       title: "immich-moments",
       getElementById: (id) => nodes.get(id),
       createElement: (tag) => makeElement(tag),
+      createElementNS: (_ns, tag) => makeElement(tag),
       createTextNode: (t) => ({ nodeType: 3, textContent: t }),
       querySelector: (sel) => {
         if (sel === 'meta[name="color-scheme"]') return themeMeta;
@@ -328,8 +329,9 @@ test("template, css, and js contain zero em dashes and zero innerHTML", () => {
   assert.match(htmlSource, /<track id="theater-track" kind="subtitles"/);
   assert.match(cssSource, /forced-colors:\s*active/);
   assert.match(cssSource, /pointer:\s*coarse/);
-  assert.match(cssSource, /scroll-padding-top:\s*132px/);
-  assert.equal(cssSource.includes("radial-gradient"), false, "no radial top glow");
+  assert.match(cssSource, /scroll-padding-top:\s*148px/);
+  const radials = cssSource.match(/radial-gradient\([^)]*\)/g) || [];
+  assert.ok(radials.every((r) => r.includes("--dot-grid")), `unexpected radial-gradient: ${radials.join(", ")}`);
   assert.equal(cssSource.includes("dashed"), false, "no dashed borders");
 });
 
@@ -349,7 +351,8 @@ test("overview populates landing sections and index health indicator", async () 
   await setImmediate();
   const healthWrap = page.nodes.get("index-health");
   assert.equal(healthWrap.hidden, false);
-  assert.equal(page.nodes.get("health-pill").textContent, "! 2 pending · 1 failed");
+  assert.equal(page.nodes.get("health-pill").textContent, "2 pending · 1 failed");
+  assert.equal(page.nodes.get("health-pill").dataset.severity, "err");
   assert.equal(page.nodes.get("health-problems").children.length, 1);
 
   const landing = page.nodes.get("results").querySelector(".landing");
@@ -434,6 +437,14 @@ test("group_by=video shows +N more in this video and browse sort toggles only wh
   assert.equal(page.history.at(-1).includes("group=video"), true);
   assert.equal(page.nodes.get("results").querySelectorAll(".more-in-video").length, 1);
 
+  // Toggle sort order keeps both aria-pressed and .active class in sync
+  const [newestBtn, oldestBtn] = page.nodes.get("sort-control").querySelectorAll("button");
+  page.nodes.get("sort-control").dispatchEvent({ type: "click", target: oldestBtn });
+  assert.equal(oldestBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(oldestBtn.classList.contains("active"), true);
+  assert.equal(newestBtn.getAttribute("aria-pressed"), "false");
+  assert.equal(newestBtn.classList.contains("active"), false);
+
   // Typing a query hides sortControl
   page.nodes.get("q").value = "cake";
   page.nodes.get("q").dispatchEvent({ type: "input" });
@@ -497,21 +508,35 @@ test("theme toggle updates meta color-scheme and syncs across tabs via storage e
   const page = createHarness({ darkSystem: false });
   assert.equal(page.themeMeta.content, "light dark");
 
-  // Toggle from system light -> dark override
+  // Toggle from system light -> explicit dark
   page.nodes.get("theme").dispatchEvent({ type: "click" });
   assert.equal(page.themeMeta.content, "dark");
-  assert.equal(page.storage.get("moments-theme"), "dark");
+  assert.equal(page.evaluate("document.documentElement.dataset.theme"), "dark");
+  assert.equal(page.storage.get("booyaka:theme"), "dark");
 
-  // Toggle back to system light -> removes override
+  // Toggle back to explicit light
   page.nodes.get("theme").dispatchEvent({ type: "click" });
-  assert.equal(page.themeMeta.content, "light dark");
-  assert.equal(page.storage.has("moments-theme"), false);
+  assert.equal(page.themeMeta.content, "light");
+  assert.equal(page.evaluate("document.documentElement.dataset.theme"), "light");
+  assert.equal(page.storage.get("booyaka:theme"), "light");
 
   // Cross-tab storage event
   for (const fn of page.winListeners.get("storage") || []) {
-    fn({ key: "moments-theme", newValue: "dark" });
+    fn({ key: "booyaka:theme", newValue: "dark" });
   }
   assert.equal(page.themeMeta.content, "dark");
+  assert.equal(page.evaluate("document.documentElement.dataset.theme"), "dark");
+
+  // Same-origin postMessage sync; ignore cross-origin
+  for (const fn of page.winListeners.get("message") || []) {
+    fn({ origin: "https://evil.example", data: { type: "booyaka:theme", theme: "light" } });
+  }
+  assert.equal(page.themeMeta.content, "dark");
+  for (const fn of page.winListeners.get("message") || []) {
+    fn({ origin: "http://localhost:8000", data: { type: "booyaka:theme", theme: "light" } });
+  }
+  assert.equal(page.themeMeta.content, "light");
+  assert.equal(page.storage.get("booyaka:theme"), "light");
 });
 
 test("blend and date presets sync aria-pressed and trigger search", async () => {

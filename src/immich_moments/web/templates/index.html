@@ -8,13 +8,19 @@
 <title>immich-moments</title>
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
 <script>
-  // Before first paint, so a reload does not flash the other theme.
+  // Before first paint, so a reload or iframe embed does not flash the wrong theme or chrome.
   try {
-    const s = localStorage.getItem("moments-theme");
-    if (s === "light" || s === "dark") {
-      document.querySelector('meta[name="color-scheme"]').content = s;
-      document.documentElement.dataset.theme = s;
+    const params = new URLSearchParams(location.search);
+    if (params.get("embed") === "1") {
+      document.documentElement.dataset.embed = "1";
     }
+    const stored = localStorage.getItem("booyaka:theme");
+    const theme = stored === "light" || stored === "dark"
+      ? stored
+      : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    document.documentElement.dataset.theme = theme;
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) meta.content = theme;
   } catch {}
 </script>
 <link rel="stylesheet" href="/static/app.css">
@@ -22,34 +28,92 @@
 <body>
 <a class="skip" href="#results">Skip to results</a>
 
-<header>
-  <div class="masthead">
-    <h1><img src="/static/icon.svg" alt="" width="22" height="22">immich&#8209;moments</h1>
-    <p class="stats">
-      <span><b>{{ stats.scenes }}</b> scenes</span>
-      <span><b>{{ stats.assets }}</b> videos</span>
-      <span title="Transcript segments"><b>{{ stats.segments }}</b> lines</span>
-      <span><b>{{ stats.people }}</b> faces</span>
-      <span class="model" title="The CLIP model these vectors were made with">{{ stats.clip_model }}</span>
-      <span id="index-health" hidden>
-        <button type="button" id="health-pill" class="health-btn" popovertarget="health-popover"></button>
-      </span>
-    </p>
-    <div class="tools">
-      <button id="theme" class="icon-button" type="button" title="Switch between light and dark">
-        <span aria-hidden="true">◐</span><span class="sr-only">Switch theme</span>
-      </button>
-      <button class="icon-button" type="button" popovertarget="shortcuts" title="Keyboard shortcuts">
-        <span aria-hidden="true">?</span><span class="sr-only">Keyboard shortcuts</span>
-      </button>
-    </div>
+<header class="topbar" data-hide-embed>
+  <div class="topbar-left">
+    <svg class="brand-mark" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="0.75" y="0.75" width="14.5" height="14.5" rx="2" stroke="currentColor" stroke-width="1.25"/>
+      <rect x="3" y="3" width="5.5" height="5.5" rx="0.75" fill="var(--accent)"/>
+      <line x1="10.25" y1="3.5" x2="13" y2="3.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="square"/>
+      <line x1="10.25" y1="6.5" x2="13" y2="6.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="square"/>
+      <line x1="3" y1="11.5" x2="13" y2="11.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="square"/>
+    </svg>
+    <h1 class="brand-name">immich-moments</h1>
+    <span class="brand-sep" aria-hidden="true">/</span>
+    <span class="brand-sub">Moments</span>
   </div>
 
+  <nav id="blend-presets" class="topbar-tabs" aria-label="Search channel mode">
+    <button type="button" class="mode-tab" data-weight="0.00" aria-pressed="false">Speech</button>
+    <button type="button" class="mode-tab active" data-weight="{{ stats.visual_weight }}" aria-pressed="true">Balanced</button>
+    <button type="button" class="mode-tab" data-weight="1.00" aria-pressed="false">Vision</button>
+  </nav>
+
+  <div class="topbar-right">
+    <span id="index-health" hidden>
+      <button type="button" id="health-pill" class="health-btn" popovertarget="health-popover"></button>
+    </span>
+    <span class="brand-ver" title="The CLIP model these vectors were made with">{{ stats.clip_model }}</span>
+    <button id="theme" class="icon-btn" type="button" title="Switch between light and dark" aria-label="Switch theme">
+      <svg class="icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="4"/>
+        <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+      </svg>
+      <svg class="icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+      </svg>
+    </button>
+    <button class="icon-btn" type="button" popovertarget="shortcuts" title="Keyboard shortcuts" aria-label="Keyboard shortcuts">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="9"/>
+        <path d="M9.5 9.5a2.5 2.5 0 0 1 4.8.8c0 1.7-2.3 2-2.3 3.4"/>
+        <circle cx="12" cy="17.2" r="0.6" fill="currentColor" stroke="none"/>
+      </svg>
+    </button>
+  </div>
+</header>
+
+<section class="metric-bar" aria-label="Index telemetry" data-hide-embed>
+  <div class="metric-ledger">
+    <span class="metric-seg">
+      <span class="metric-k">Scenes</span>
+      <span class="metric-v">{{ stats.scenes }}</span>
+    </span>
+    <span class="metric-seg">
+      <span class="metric-k">Videos</span>
+      <span class="metric-v">{{ stats.assets }}</span>
+    </span>
+    <span class="metric-seg" title="Transcript segments">
+      <span class="metric-k">Lines</span>
+      <span class="metric-v">{{ stats.segments }}</span>
+    </span>
+    <span class="metric-seg">
+      <span class="metric-k">People</span>
+      <span class="metric-v">{{ stats.people }}</span>
+    </span>
+    <span class="metric-seg">
+      <span class="metric-k">Visual</span>
+      <span class="metric-v">{{ stats.visual_done }}/{{ stats.assets }}</span>
+    </span>
+    <span class="metric-seg">
+      <span class="metric-k">Audio</span>
+      <span class="metric-v">{{ stats.audio_done }}/{{ stats.assets }}</span>
+    </span>
+    <span class="metric-seg" id="ledger-status-seg">
+      <span class="metric-k">Index</span>
+      <span class="metric-v {% if stats.failed > 0 %}metric-warn{% elif stats.pending_visual > 0 or stats.pending_audio > 0 %}metric-ochre{% else %}metric-ok{% endif %}" id="ledger-status">
+        {%- if stats.failed > 0 %}{{ stats.failed }} failed{% elif stats.pending_visual > 0 or stats.pending_audio > 0 %}{{ stats.pending_visual + stats.pending_audio }} pending{% else %}Ready{% endif -%}
+      </span>
+    </span>
+  </div>
+  <span class="metric-meta" id="ledger-latest" hidden></span>
+</section>
+
+<div class="command-strip">
   <search aria-label="Search footage">
     <div class="command-bar">
       <form id="search" autocomplete="off">
         <div class="field">
-          <svg class="field-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <svg class="field-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="11" cy="11" r="7"/><path d="M16.5 16.5 21 21"/>
           </svg>
           <label class="sr-only" for="q">What are you looking for</label>
@@ -61,18 +125,17 @@
       </form>
 
       <div class="command-switches">
-        <span id="blend-presets" class="segmented" role="group" aria-label="Blend presets">
-          <button type="button" data-weight="0.00" aria-pressed="false">Speech</button>
-          <button type="button" data-weight="{{ stats.visual_weight }}" aria-pressed="true">Balanced</button>
-          <button type="button" data-weight="1.00" aria-pressed="false">Vision</button>
-        </span>
-
-        <span id="group-toggle" class="segmented" role="group" aria-label="Result grouping">
-          <button type="button" data-group="scenes" aria-pressed="true">All scenes</button>
-          <button type="button" data-group="video" aria-pressed="false">One per video</button>
+        <span id="group-toggle" class="seg-bar seg-bar-compact" role="group" aria-label="Result grouping">
+          <button type="button" class="seg-opt active" data-group="scenes" aria-pressed="true">All scenes</button>
+          <button type="button" class="seg-opt" data-group="video" aria-pressed="false">One per video</button>
         </span>
 
         <button type="button" id="filters-toggle" class="filters-toggle" popovertarget="filter-tray">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="4" y1="6" x2="20" y2="6"/>
+            <line x1="7" y1="12" x2="17" y2="12"/>
+            <line x1="10" y1="18" x2="14" y2="18"/>
+          </svg>
           <span>Filters</span>
           <span id="filters-badge" class="filters-badge" hidden>0</span>
         </button>
@@ -82,18 +145,30 @@
     <div id="filter-tray" class="filter-tray" popover="auto">
       <div class="tray-head">
         <h2>Filters</h2>
-        <button class="icon-button" type="button" popovertarget="filter-tray" popovertargetaction="hide" aria-label="Close filters">
-          <span aria-hidden="true">×</span>
+        <button class="icon-btn" type="button" popovertarget="filter-tray" popovertargetaction="hide" aria-label="Close filters">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6 6 18M6 6l12 12"/>
+          </svg>
         </button>
       </div>
       <div class="tray-grid">
         <div class="tray-row">
           <label for="people">Person</label>
-          <select id="people"><option value="">anyone</option></select>
+          <div class="select-wrap">
+            <select id="people" class="custom-select"><option value="">Anyone</option></select>
+            <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 9 6 6 6-6"/>
+            </svg>
+          </div>
         </div>
         <div class="tray-row">
           <label for="albums">Album</label>
-          <select id="albums"><option value="">any album</option></select>
+          <div class="select-wrap">
+            <select id="albums" class="custom-select"><option value="">Any album</option></select>
+            <svg class="select-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 9 6 6 6-6"/>
+            </svg>
+          </div>
         </div>
         <div class="tray-row">
           <label for="since">Date range</label>
@@ -103,10 +178,10 @@
             <span class="tray-sep" aria-hidden="true">to</span>
             <input id="until" type="date" title="Only videos taken on or before this day">
           </div>
-          <span id="date-presets" class="segmented" role="group" aria-label="Quick date range">
-            <button type="button" data-range="30d" aria-pressed="false">30d</button>
-            <button type="button" data-range="1y" aria-pressed="false">1y</button>
-            <button type="button" data-range="all" aria-pressed="true">All</button>
+          <span id="date-presets" class="seg-bar" role="group" aria-label="Quick date range">
+            <button type="button" class="seg-opt" data-range="30d" aria-pressed="false">30d</button>
+            <button type="button" class="seg-opt" data-range="1y" aria-pressed="false">1y</button>
+            <button type="button" class="seg-opt active" data-range="all" aria-pressed="true">All</button>
           </span>
         </div>
         <div class="tray-row">
@@ -121,9 +196,9 @@
         </div>
         <div class="tray-row" id="sort-row">
           <span class="tray-label">Browse order</span>
-          <span id="sort-control" class="segmented" role="group" aria-label="Browse sort order" hidden>
-            <button type="button" data-sort="newest" aria-pressed="true">Newest</button>
-            <button type="button" data-sort="oldest" aria-pressed="false">Oldest</button>
+          <span id="sort-control" class="seg-bar" role="group" aria-label="Browse sort order" hidden>
+            <button type="button" class="seg-opt active" data-sort="newest" aria-pressed="true">Newest</button>
+            <button type="button" class="seg-opt" data-sort="oldest" aria-pressed="false">Oldest</button>
           </span>
         </div>
       </div>
@@ -131,7 +206,7 @@
   </search>
 
   <div id="filters" class="chips" aria-label="Active filters"></div>
-</header>
+</div>
 
 <main>
   <p id="hint" class="note" role="status" aria-live="polite">Type what you remember, or pick who is in it. Scene vectors and the transcript are searched together.</p>
@@ -142,8 +217,21 @@
   </div>
 </main>
 
+<footer class="site-footer" data-hide-embed>
+  <span>immich-moments</span>
+  <span class="footer-sep" aria-hidden="true">·</span>
+  <span>Christo Bosch / Booyaka101</span>
+</footer>
+
 <div id="health-popover" popover="auto">
-  <h2>Index health</h2>
+  <div class="popover-head">
+    <h2>Index health</h2>
+    <button class="icon-btn" type="button" popovertarget="health-popover" popovertargetaction="hide" aria-label="Close index health">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <path d="M18 6 6 18M6 6l12 12"/>
+      </svg>
+    </button>
+  </div>
   <p id="health-summary" class="note"></p>
   <ul id="health-problems" class="health-list"></ul>
   <p class="note">Run <code>immich-moments status</code> or <code>immich-moments index --retry-failed</code> to inspect or retry.</p>
@@ -151,16 +239,24 @@
 </div>
 
 <div id="shortcuts" popover="auto">
-  <h2>Keyboard</h2>
+  <div class="popover-head">
+    <h2>Keyboard shortcuts</h2>
+    <button class="icon-btn" type="button" popovertarget="shortcuts" popovertargetaction="hide" aria-label="Close keyboard shortcuts">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <path d="M18 6 6 18M6 6l12 12"/>
+      </svg>
+    </button>
+  </div>
   <dl>
-    <dt><kbd>/</kbd></dt><dd>jump to the search box</dd>
-    <dt><kbd>Esc</kbd></dt><dd>close panel, clear box, or clear filters</dd>
-    <dt><kbd>J</kbd> / <kbd>K</kbd></dt><dd>move between result cards</dd>
-    <dt><kbd>Enter</kbd></dt><dd>search, or open focused moment</dd>
-    <dt><kbd>Space</kbd></dt><dd>play or pause inside theater</dd>
-    <dt><kbd>←</kbd> / <kbd>→</kbd></dt><dd>seek -5s or +5s in theater</dd>
-    <dt><kbd>[</kbd> / <kbd>]</kbd></dt><dd>previous or next scene in theater</dd>
-    <dt><kbd>?</kbd></dt><dd>this panel</dd>
+    <dt><kbd>/</kbd></dt><dd>Jump to the search box</dd>
+    <dt><kbd>Ctrl</kbd>+<kbd>Enter</kbd></dt><dd>Run search when ready</dd>
+    <dt><kbd>Esc</kbd></dt><dd>Close panel, clear box, or clear filters</dd>
+    <dt><kbd>J</kbd> / <kbd>K</kbd></dt><dd>Move between result cards</dd>
+    <dt><kbd>Enter</kbd></dt><dd>Search, or open focused moment</dd>
+    <dt><kbd>Space</kbd></dt><dd>Play or pause inside theater</dd>
+    <dt><kbd>←</kbd> / <kbd>→</kbd></dt><dd>Seek -5s or +5s in theater</dd>
+    <dt><kbd>[</kbd> / <kbd>]</kbd></dt><dd>Previous or next scene in theater</dd>
+    <dt><kbd>?</kbd></dt><dd>Toggle this panel</dd>
   </dl>
   <p class="note">Everything you pick lives in the URL, so a search is a link you can keep.</p>
   <button class="primary" type="button" popovertarget="shortcuts" popovertargetaction="hide">Close</button>
@@ -173,8 +269,10 @@
         <h2 id="theater-title">Video moment</h2>
         <p id="theater-meta" class="theater-meta"></p>
       </div>
-      <button id="theater-close" class="icon-button" type="button" autofocus aria-label="Close video theater">
-        <span aria-hidden="true">×</span>
+      <button id="theater-close" class="icon-btn" type="button" autofocus aria-label="Close video theater">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+          <path d="M18 6 6 18M6 6l12 12"/>
+        </svg>
       </button>
     </div>
 
@@ -190,25 +288,36 @@
         <div class="theater-toolbar" role="toolbar" aria-label="Playback actions">
           <div class="transport-group">
             <button type="button" id="theater-back5" class="transport-btn">-5s</button>
-            <button type="button" id="theater-restart" class="transport-btn">↻ Moment</button>
+            <button type="button" id="theater-restart" class="transport-btn">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+                <path d="M3 3v5h5"/>
+              </svg>
+              <span>Moment</span>
+            </button>
             <button type="button" id="theater-fwd5" class="transport-btn">+5s</button>
           </div>
           <div class="theater-actions">
             <button type="button" id="theater-copy-link" class="text-action">Copy link</button>
             <a id="theater-vtt" class="text-action" download>.vtt</a>
-            <a id="theater-immich" class="text-action" target="_blank" rel="noopener">Immich ↗</a>
+            <a id="theater-immich" class="text-action" target="_blank" rel="noopener">
+              <span>Immich</span>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M7 17 17 7M9 7h8v8"/>
+              </svg>
+            </a>
           </div>
         </div>
 
         <section class="theater-scenes-section" aria-labelledby="theater-scenes-heading">
-          <h3 id="theater-scenes-heading">Filmstrip</h3>
+          <h3 id="theater-scenes-heading">01 / Filmstrip</h3>
           <ol id="theater-scenes" class="theater-scenes" tabindex="0" role="region" aria-label="Scene timeline"></ol>
         </section>
       </div>
 
       <section id="theater-transcript" class="theater-transcript" aria-labelledby="theater-transcript-heading">
         <div class="theater-transcript-head">
-          <h3 id="theater-transcript-heading">Transcript</h3>
+          <h3 id="theater-transcript-heading">02 / Transcript</h3>
           <button type="button" id="theater-copy-transcript" class="text-action">Copy</button>
         </div>
         <ol id="theater-lines" class="theater-lines"></ol>

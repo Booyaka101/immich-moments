@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.8.0 - 2027-01-02
+
+### Added
+
+- `?embed=1` mode (`data-embed="1"` hides header, metric bar, and footer chrome for iframe embedding).
+- Same-origin `postMessage` theme sync (`{ type: "booyaka:theme", theme }`), ignoring cross-origin messages.
+- `Ctrl+Enter` / `Cmd+Enter` shortcut to run search when active.
+- Hairline metric ledger showing scenes, videos, transcript lines, people, visual/audio completion, index status, and latest clip date.
+
+### Changed
+
+- Refreshed the web UI and `icon.svg` with the Booyaka v3 design system (Pure Paper light, Crisp Obsidian dark, Signal Terracotta accent, zero CDN dependencies, neutral media canvases).
+- Replaced the header with a 46px sticky top instrument bar containing the channel mode tabs (`Speech`, `Balanced`, `Vision`), health indicator pill (with `data-severity` styling), theme toggle, and shortcuts button.
+- Switched theme persistence to `localStorage["booyaka:theme"]` storing explicit `"light"` or `"dark"`, honoring `prefers-color-scheme: dark` when unset.
+- Extracted `createPlayBadge()` in `app.js` for the inline SVG play badge shared by recent video and result cards.
+
+### Fixed
+
+- `syncSortControl()` now keeps `.active` in sync with `aria-pressed` when switching between `Newest` and `Oldest` while browsing.
+- `message` listener uses `location.origin` consistently with the rest of `app.js`.
+- Removed unused `cta-btn-inline` class from the search submit button.
+- Updated `tests/web/v1_5.test.mjs` with `createElementNS` and aligned assertions with the Booyaka v3 UI and theme contract.
+
 ## 1.7.0 - 2027-01-01
 
 ### Added

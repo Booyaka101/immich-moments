@@ -16,6 +16,8 @@ const indexHealth = document.getElementById("index-health");
 const healthPill = document.getElementById("health-pill");
 const healthSummary = document.getElementById("health-summary");
 const healthProblems = document.getElementById("health-problems");
+const ledgerStatus = document.getElementById("ledger-status");
+const ledgerLatest = document.getElementById("ledger-latest");
 const datePresets = document.getElementById("date-presets");
 const blendPresets = document.getElementById("blend-presets");
 const groupToggle = document.getElementById("group-toggle");
@@ -181,23 +183,26 @@ loadMoreBtn?.addEventListener("click", () => {
 });
 
 themeButton.addEventListener("click", () => {
-  const sysDark = systemDark();
-  const current = currentTheme(sysDark);
-  const next = current === "dark" ? "light" : "dark";
-  const sys = sysDark ? "dark" : "light";
-  if (next === sys) {
-    applyTheme("light dark");
-    try { localStorage.removeItem("moments-theme"); } catch {}
-  } else {
-    applyTheme(next);
-    try { localStorage.setItem("moments-theme", next); } catch {}
-  }
+  const next = currentTheme() === "dark" ? "light" : "dark";
+  applyTheme(next);
+  try { localStorage.setItem("booyaka:theme", next); } catch {}
 });
 
 window.addEventListener("storage", (event) => {
-  if (event.key !== "moments-theme") return;
-  const val = event.newValue === "light" || event.newValue === "dark" ? event.newValue : "light dark";
+  if (event.key !== "booyaka:theme") return;
+  const val = event.newValue === "light" || event.newValue === "dark"
+    ? event.newValue
+    : (systemDark() ? "dark" : "light");
   applyTheme(val);
+});
+
+window.addEventListener("message", (event) => {
+  if (event.origin !== location.origin) return;
+  if (event.data?.type !== "booyaka:theme") return;
+  const t = event.data.theme;
+  if (t !== "light" && t !== "dark") return;
+  applyTheme(t);
+  try { localStorage.setItem("booyaka:theme", t); } catch {}
 });
 
 setupTheaterEvents();
@@ -206,6 +211,16 @@ window.addEventListener("keydown", (event) => {
   const target = event.target;
   const inField = Boolean(target?.matches?.("input, select, textarea"));
   const theaterOpen = Boolean(theater?.open);
+
+  if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !theaterOpen) {
+    if (button && !button.disabled && anything()) {
+      event.preventDefault();
+      clearTimeout(typing);
+      if (box.value.trim()) clearLike();
+      run();
+    }
+    return;
+  }
 
   if (theaterOpen) {
     handleTheaterKeydown(event);
@@ -223,8 +238,11 @@ window.addEventListener("keydown", (event) => {
     document.getElementById("shortcuts")?.togglePopover?.();
   } else if ((event.key === "j" || event.key === "k") && !inField && !event.ctrlKey && !event.metaKey && !event.altKey) {
     moveCardFocus(event.key === "j" ? 1 : -1);
-  } else if (event.key === "Escape" && !document.querySelector?.("[popover]:popover-open")) {
-    if (box.value) {
+  } else if (event.key === "Escape") {
+    const openPopover = document.querySelector?.("[popover]:popover-open");
+    if (openPopover) {
+      openPopover.hidePopover?.();
+    } else if (box.value) {
       box.value = "";
       clearTimeout(typing);
       rerunOrClear();
@@ -280,7 +298,9 @@ function isoDaysAgo(days) {
 function syncPressedGroup(container, matcher) {
   if (!container?.querySelectorAll) return;
   for (const btn of container.querySelectorAll("button")) {
-    btn.setAttribute("aria-pressed", matcher(btn) ? "true" : "false");
+    const activeState = Boolean(matcher(btn));
+    btn.setAttribute("aria-pressed", activeState ? "true" : "false");
+    btn.classList.toggle("active", activeState);
   }
 }
 
@@ -324,9 +344,9 @@ function syncSortControl() {
   if (sortControl.querySelectorAll) {
     for (const btn of sortControl.querySelectorAll("button")) {
       btn.disabled = !browsing;
-      btn.setAttribute("aria-pressed", btn.dataset.sort === currentSort ? "true" : "false");
     }
   }
+  syncPressedGroup(sortControl, (btn) => btn.dataset.sort === currentSort);
 }
 
 function moveCardFocus(delta) {
@@ -452,6 +472,15 @@ async function loadOverview() {
     if (!data || typeof data !== "object") return;
     overviewData = data;
     renderHealth(data.health);
+    if (ledgerLatest) {
+      const latestDate = data.recent_videos?.[0]?.file_created_at?.slice?.(0, 10);
+      if (latestDate) {
+        ledgerLatest.textContent = `Latest clip ${latestDate}`;
+        ledgerLatest.hidden = false;
+      } else {
+        ledgerLatest.hidden = true;
+      }
+    }
     if (!anything() && !inflight && results?.querySelector?.(".landing")) {
       showEmpty();
     }
@@ -464,6 +493,19 @@ function renderHealth(health) {
   if (!indexHealth || !healthPill) return;
   const pending = (health?.pending_visual || 0) + (health?.pending_audio || 0);
   const failed = health?.failed || 0;
+  if (ledgerStatus) {
+    ledgerStatus.classList.remove("metric-ok", "metric-ochre", "metric-warn");
+    if (failed > 0) {
+      ledgerStatus.textContent = `${failed} failed`;
+      ledgerStatus.classList.add("metric-warn");
+    } else if (pending > 0) {
+      ledgerStatus.textContent = `${pending} pending`;
+      ledgerStatus.classList.add("metric-ochre");
+    } else {
+      ledgerStatus.textContent = "Ready";
+      ledgerStatus.classList.add("metric-ok");
+    }
+  }
   if (pending === 0 && failed === 0) {
     indexHealth.hidden = true;
     return;
@@ -471,7 +513,8 @@ function renderHealth(health) {
   const parts = [];
   if (pending > 0) parts.push(`${pending} pending`);
   if (failed > 0) parts.push(`${failed} failed`);
-  healthPill.textContent = `! ${parts.join(" · ")}`;
+  healthPill.textContent = parts.join(" · ");
+  healthPill.dataset.severity = failed > 0 ? "err" : "warn";
   healthPill.title = "Some videos are pending indexing or failed";
   indexHealth.hidden = false;
 
@@ -840,8 +883,7 @@ function recentVideoCard(video) {
   if (video.duration) {
     frame.append(text("span", "stamp", video.duration));
   }
-  const playBadge = text("span", "play-badge", "▶");
-  playBadge.setAttribute("aria-hidden", "true");
+  const playBadge = createPlayBadge();
   frame.append(playBadge);
 
   const info = document.createElement("div");
@@ -987,8 +1029,7 @@ function card(hit) {
   }
   const stamp = text("span", "stamp", hit.timestamp);
   stamp.title = `A ${hit.duration} scene starting at ${hit.timestamp}`;
-  const playBadge = text("span", "play-badge", "▶");
-  playBadge.setAttribute("aria-hidden", "true");
+  const playBadge = createPlayBadge();
   thumbTrigger.append(stamp, playBadge);
   frame.append(thumbTrigger);
   node.append(frame);
@@ -1090,6 +1131,22 @@ function signalDot(className, titleText) {
   node.title = titleText;
   node.setAttribute("aria-label", titleText);
   return node;
+}
+
+function createPlayBadge() {
+  const badge = document.createElement("span");
+  badge.className = "play-badge";
+  badge.setAttribute("aria-hidden", "true");
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("width", "12");
+  svg.setAttribute("height", "12");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "currentColor");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", "M8 5.5v13l10-6.5z");
+  svg.append(path);
+  badge.append(svg);
+  return badge;
 }
 
 function text(tagName, className, value) {

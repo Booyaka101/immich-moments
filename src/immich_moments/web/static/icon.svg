@@ -1,8 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="immich-moments">
-  <rect width="32" height="32" rx="8" fill="#5b5bd6"/>
-  <g fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round">
-    <circle cx="14" cy="14" r="7.5"/>
-    <path d="M20 20l5.5 5.5"/>
-  </g>
-  <path d="M12 10.8v6.4l5.6-3.2z" fill="#fff"/>
+  <rect width="32" height="32" rx="7" fill="#131315"/>
+  <rect x="1.25" y="1.25" width="29.5" height="29.5" rx="5.75" fill="none" stroke="rgba(255,255,255,0.16)" stroke-width="1.5"/>
+  <rect x="6" y="6" width="11" height="11" rx="2" fill="#f06a43"/>
+  <path d="M10.2 9.2v4.6l3.9-2.3z" fill="#0c0c0d"/>
+  <line x1="20.5" y1="8.25" x2="26" y2="8.25" stroke="#f4f4f6" stroke-width="2" stroke-linecap="square"/>
+  <line x1="20.5" y1="14.25" x2="26" y2="14.25" stroke="#f4f4f6" stroke-width="2" stroke-linecap="square"/>
+  <line x1="6" y1="22.5" x2="26" y2="22.5" stroke="#f4f4f6" stroke-width="2" stroke-linecap="square"/>
 </svg>
