@@ -197,7 +197,7 @@ window.addEventListener("storage", (event) => {
 });
 
 window.addEventListener("message", (event) => {
-  if (event.origin !== window.location.origin) return;
+  if (event.origin !== location.origin) return;
   if (event.data?.type !== "booyaka:theme") return;
   const t = event.data.theme;
   if (t !== "light" && t !== "dark") return;
