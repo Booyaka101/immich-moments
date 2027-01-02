@@ -344,9 +344,9 @@ function syncSortControl() {
   if (sortControl.querySelectorAll) {
     for (const btn of sortControl.querySelectorAll("button")) {
       btn.disabled = !browsing;
-      btn.setAttribute("aria-pressed", btn.dataset.sort === currentSort ? "true" : "false");
     }
   }
+  syncPressedGroup(sortControl, (btn) => btn.dataset.sort === currentSort);
 }
 
 function moveCardFocus(delta) {
