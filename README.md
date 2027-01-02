@@ -9,7 +9,7 @@
   &nbsp;
   <a href="#search-and-ui"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg"><img alt="Search and UI" src=".github/assets/btn-2-dark.svg" height="34"></picture></a>
   &nbsp;
-  <a href="https://github.com/Booyaka101/immich-moments/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg"><img alt="Release v1.7.0" src=".github/assets/btn-3-dark.svg" height="34"></picture></a>
+  <a href="https://github.com/Booyaka101/immich-moments/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg"><img alt="Release v1.8.0" src=".github/assets/btn-3-dark.svg" height="34"></picture></a>
 </p>
 
 <p align="center">
@@ -33,7 +33,7 @@ One frame per video. A fourteen minute birthday tape is one thumbnail, so the mo
 
 `immich-moments` indexes the inside of your videos. It splits each one into scenes, embeds a frame from each scene with the same CLIP model your Immich already runs, matches faces against the people you have already named in Immich, transcribes the audio with Whisper, and puts it all behind one search box. It talks to Immich over the public REST API. No fork, no Postgres access, no re-encoding, and nothing leaves your machine.
 
-- **Install:** `pip install immich-moments` (Python 3.12+, `ffmpeg` + `ffprobe`) or `docker pull ghcr.io/booyaka101/immich-moments:1.7.0`
+- **Install:** `pip install immich-moments` (Python 3.12+, `ffmpeg` + `ffprobe`) or `docker pull ghcr.io/booyaka101/immich-moments:1.8.0`
 - **Compatibility:** Immich `v3.2+` and `v4.x` (live-tested against `v3.2.2` and `v4.0.1`).
 - **API access:** Read-only by default (`--write-back` is opt-in). Use an admin API key scoped to `adminConfig.read` (or `systemConfig.read` on older servers), `asset.read`, `asset.view`, `asset.download`, `person.read`, and `album.read` (plus `asset.update`, `tag.create`, `tag.asset` only for `--write-back`).
 - **Security:** The web UI has no authentication and binds to `127.0.0.1:8099` by default. Put it behind an authenticated reverse proxy before exposing it beyond loopback.
@@ -82,7 +82,7 @@ Or next to an existing Immich stack, with [docker-compose.example.yml](docker-co
 ```yaml
 services:
   immich-moments:
-    image: ghcr.io/booyaka101/immich-moments:1.7.0
+    image: ghcr.io/booyaka101/immich-moments:1.8.0
     environment:
       IMMICH_URL: http://immich-server:2283
       IMMICH_PUBLIC_URL: http://localhost:2283   # where your browser reaches Immich
